@@ -1,4 +1,28 @@
 
+# General
+
+```
+Below are build steps for win64. 
+
+
+Linux:
+go-fitz (currently used for fallback rendering of some doc formats) bundles libmupdf which comes with its own libjpeg, 
+very likely resulting in ABI issues at runtime; look for server errors in dev console.
+
+The solution is installing compatible libmupdf (and libmujs) and building with extlib tag, along the lines of:
+
+CGO_ENABLED=1 \
+CGO_CFLAGS="-I/usr/include/mupdf" \
+CGO_LDFLAGS="-L/usr/local/lib -lmupdf -lvips" \
+/usr/local/go/bin/go build -a -v -tags extlib -ldflags="-s -w" -o thumbnailer .
+
+
+Portability:
+AppImage works, for example via docker cli in wsl2. 
+The assembly process is somewhat involved.
+```
+
+
 # Dependencies
 
 ```
@@ -120,7 +144,8 @@ go build -trimpath -ldflags="-s -w"
 
 
 # check via thumbnailer -vv
-	thumbnailer: 0.2.3
-	libvips: 8.18.0
-	FzVersion: 1.24.9
+	thumbnailer: 0.2.4
+	libvips: 8.18.4
+	libmobi: 0.12
+	FzVersion: 1.28.0
 ```
