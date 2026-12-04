@@ -84,6 +84,7 @@ document.addEventListener("DOMContentLoaded", ev => {
 				img.style.imageRendering = 'crisp-edges';
 			}
 			img.style.opacity = 1;
+			img.classList.add("loaded");
 			container.style.minHeight = '0px';
 
 			// implements vertical crop with fadeout
@@ -384,29 +385,177 @@ document.addEventListener("DOMContentLoaded", ev => {
 		localStorage.scheme = result ? "light" : "dark";
 	});
 
-	// menu
-	document.getElementById('menu').addEventListener('click', () => {
-		const menuList = document.getElementById('menuList');
-		if (menuList.style.display === 'block') {
-			menuList.style.display = 'none';
-			document.getElementById('menuOverlay').style.display = 'none';
-		} else {
-			menuList.style.display = 'block';
-			document.getElementById('menuOverlay').style.display = 'block';
-		}
-	});
+	// find in page: item names are hidden="until-found"; the browser reveals a matching name (and scrolls to it),
+	// shown as a label on its tile until the next match or user interaction
+	if ("onbeforematch" in document.body) {
+		let foundItem = null;
 
-	(() => {
-		document.querySelectorAll('.dir-container').forEach(container => {
-			const listItem = document.createElement('li');
-			listItem.textContent = container.querySelector('span').textContent;
-			listItem.setAttribute('data-target', container.id);
-			listItem.addEventListener('click', (event) => {
-				menuList.style.display = 'none';
-				document.getElementById('menuOverlay').style.display = 'none';
-				document.getElementById(event.target.getAttribute('data-target')).scrollIntoView();
-			});
-			document.getElementById('menuList').appendChild(listItem);
+		const hideFound = () => {
+			if (!foundItem) return;
+			foundItem.classList.remove("found");
+			foundItem.querySelector("span.name").setAttribute("hidden", "until-found");
+			foundItem = null;
+		};
+
+		document.addEventListener("beforematch", ev => {
+			const item = ev.target.closest("ul.flex li");
+			if (!item) return;
+			if (item !== foundItem) hideFound();
+			foundItem = item;
+			item.classList.add("found");
 		});
-	})();
+
+		// not on scroll: the browser scrolls to the match itself
+		document.addEventListener("pointerdown", hideFound);
+		document.addEventListener("wheel", hideFound, { passive: true });
+		document.addEventListener("touchstart", hideFound, { passive: true });
+	} else {
+		document.querySelectorAll("span.name[hidden]").forEach(name => name.removeAttribute("hidden"));
+		document.body.classList.add("names-legacy");
+	}
+
+	// menu (folder navigation)
+	const menuBtn = document.getElementById("menuBtn");
+	const menuPanel = document.getElementById("menuPanel");
+	const menuOverlay = document.getElementById("menuOverlay");
+	const menuFilter = document.getElementById("menuFilter");
+	const menuList = document.getElementById("menuList");
+	const dirs = [...document.querySelectorAll(".dir-container")];
+
+	if (!menuBtn.classList.contains("hidden") && dirs.length) {
+		const root = dirs[0].querySelector("span").textContent;
+		let activeEntry = null;
+
+		const entries = dirs.map((dir, i) => {
+			const full = dir.querySelector("span").textContent;
+			const rel = i == 0 || !full.startsWith(root) ? "" : full.slice(root.length).replace(/^[\\/]+/, "");
+			const leaf = (rel || full).split(/[\\/]/).filter(Boolean).pop() || full;
+			const parent = rel ? rel.slice(0, rel.length - leaf.length) : "";
+
+			// items: files listed right after this dir (none if followed by another dir)
+			const li = dir.closest("li");
+			const ul = li.nextElementSibling ? null : li.parentElement.nextElementSibling;
+			const count = ul && ul.classList.contains("flex") ? ul.children.length : 0;
+
+			const item = document.createElement("li");
+			item.title = full;
+			const name = document.createElement("span");
+			name.className = "dir-path";
+			if (parent) {
+				const p = document.createElement("span");
+				p.className = "dir-parent";
+				p.textContent = parent;
+				name.append(p);
+			}
+			name.append(leaf);
+			const cnt = document.createElement("span");
+			cnt.className = "dir-count";
+			cnt.textContent = count || "";
+			if (!count) item.classList.add("empty");
+			item.append(name, cnt);
+			menuList.append(item);
+
+			const entry = { dir, item, text: (rel || leaf).toLowerCase() };
+			item.addEventListener("click", () => jump(entry));
+			return entry;
+		});
+
+		const isOpen = () => menuPanel.classList.contains("open");
+
+		const setActive = entry => {
+			if (activeEntry) activeEntry.item.classList.remove("active");
+			activeEntry = entry;
+			if (entry) {
+				entry.item.classList.add("active");
+				entry.item.scrollIntoView({ block: "nearest" });
+			}
+		};
+
+		// last dir heading at or above the top of the viewport
+		const currentEntry = () => {
+			let cur = entries[0];
+			for (const e of entries) {
+				if (e.dir.getBoundingClientRect().top > 60) break;
+				cur = e;
+			}
+			return cur;
+		};
+
+		const applyFilter = () => {
+			const q = menuFilter.value.trim().toLowerCase();
+			let first = null;
+			entries.forEach(e => {
+				e.item.hidden = q != "" && !e.text.includes(q);
+				if (!e.item.hidden && !first) first = e;
+			});
+			setActive(first);
+		};
+
+		const openMenu = () => {
+			const cur = currentEntry();
+			entries.forEach(e => e.item.classList.toggle("current", e === cur));
+			menuFilter.value = "";
+			applyFilter();
+			menuPanel.classList.add("open");
+			menuOverlay.classList.add("open");
+			menuBtn.setAttribute("aria-expanded", "true");
+			menuBtn.textContent = "✖";
+			setActive(cur);
+			cur.item.scrollIntoView({ block: "center" });
+			// no on-screen keyboard popping up on touch devices
+			if (window.matchMedia("(pointer: fine)").matches) menuFilter.focus({ preventScroll: true });
+		};
+
+		const closeMenu = () => {
+			menuPanel.classList.remove("open");
+			menuOverlay.classList.remove("open");
+			menuBtn.setAttribute("aria-expanded", "false");
+			menuBtn.textContent = "☰";
+			menuFilter.blur();
+		};
+
+		// instant jump (no smooth scrolling: only the target area loads its images)
+		const jump = entry => {
+			closeMenu();
+			entry.dir.scrollIntoView({ block: "start" });
+		};
+
+		menuBtn.addEventListener("click", () => isOpen() ? closeMenu() : openMenu());
+		menuOverlay.addEventListener("click", closeMenu);
+		menuFilter.addEventListener("input", applyFilter);
+
+		document.addEventListener("keydown", ev => {
+			if (ev.defaultPrevented) return; // handled by lightbox
+
+			if (!isOpen()) {
+				if (ev.key === "m" && !ev.ctrlKey && !ev.altKey && !ev.metaKey && lightbox.style.display !== "flex") {
+					ev.preventDefault();
+					openMenu();
+				}
+				return;
+			}
+
+			switch (ev.key) {
+				case "Escape":
+					ev.preventDefault();
+					closeMenu();
+					break;
+				case "ArrowDown":
+				case "ArrowUp": {
+					ev.preventDefault();
+					const vis = entries.filter(e => !e.item.hidden);
+					if (!vis.length) break;
+					const i = vis.indexOf(activeEntry);
+					setActive(vis[ev.key === "ArrowDown" ? Math.min(i + 1, vis.length - 1) : Math.max(i - 1, 0)]);
+					break;
+				}
+				case "Enter":
+					if (activeEntry && !activeEntry.item.hidden) {
+						ev.preventDefault();
+						jump(activeEntry);
+					}
+					break;
+			}
+		});
+	}
 });

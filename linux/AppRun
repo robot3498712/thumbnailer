@@ -1,0 +1,10 @@
+#!/bin/sh
+# AppImage entry point: ImageMagick (BMP via libvips magickload) looks for its coders and configuration
+# at compiled-in system paths otherwise.
+
+HERE="$(dirname "$(readlink -f "$0")")"
+
+export MAGICK_CODER_MODULE_PATH="$HERE/usr/lib/ImageMagick/coders"
+export MAGICK_CONFIGURE_PATH="$HERE/usr/etc/ImageMagick-6"
+
+exec "$HERE/usr/bin/thumbnailer" "$@"

@@ -2,7 +2,8 @@ package gomobi
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/vendor/libmobi/src
-#cgo LDFLAGS: -L${SRCDIR}/vendor/libmobi/lib -lmobi
+#cgo windows LDFLAGS: -L${SRCDIR}/vendor/libmobi/lib -lmobi
+#cgo linux,amd64 LDFLAGS: -L${SRCDIR}/vendor/libmobi/lib/linux_amd64 -lmobi
 #include <stdlib.h>
 #include <stdio.h>
 #include <mobi.h>

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io/ioutil"
 	"math/rand"
 	"net"
@@ -16,22 +17,21 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"image"
-	"image/draw"
-
-	"github.com/gen2brain/go-fitz"
 	"github.com/briandowns/spinner"
 
+	djvu "thumbnailer/go-djvu"
 	mobi "thumbnailer/go-mobi"
+	mupdf "thumbnailer/go-mupdf"
 	"thumbnailer/vips"
 )
 
@@ -41,6 +41,30 @@ const (
 
 	// resize trigger
 	resizeMinMpx = 14.7
+
+	// mupdf: max. concurrently open documents (each MuPDF context caches up to 256 MB), refer to openDoc()
+	fzMaxDocs = 4
+
+	// mupdf: render resolution (thumbnail range, image clip max., lightbox page) and lightbox image width
+	fzThumbMinDpi = 36.0
+	fzThumbMaxDpi = 300.0
+	fzClipMaxDpi  = 1200.0
+	fzViewDpi     = 144.0
+	fzViewPx      = 1600.0
+
+	// mupdf: min. page area fraction covered by an image to be considered an image page (cover) on pages with text
+	fzImageMinFrac = 0.5
+
+	// mupdf: a clipped image is trimmed if its content (non-white) covers less than this fraction
+	fzTrimMaxFrac = 0.5
+
+	// djvu: max. concurrently rendered documents, lightbox page box (pixels)
+	djvuMaxDocs  = 4
+	djvuViewW    = 1600
+	djvuViewH    = 2400
+
+	// djvu: max. per channel deviation for a page to be considered blank (refer to djvuBlank())
+	djvuBlankTol = 4
 )
 
 var (
@@ -51,7 +75,8 @@ var (
 	staticFS embed.FS
 
 	cfg Config
-	mu sync.Mutex
+	fzSem = make(chan struct{}, fzMaxDocs)
+	djvuSem = make(chan struct{}, djvuMaxDocs)
 	fileInfos []FileInfo
 
 	fileFormats = map[string]string{
@@ -71,6 +96,8 @@ var (
 		"azw" : "doc",
 		"azw3": "doc",
 		"azw4": "doc",
+		"djv" : "doc",
+		"djvu": "doc",
 		"epub": "doc",
 		"mobi": "doc",
 		"pdb" : "doc",
@@ -160,9 +187,10 @@ type FileInfo struct {
 }
 
 type EpubItem struct {
-	Href      string `xml:"href,attr"`
-	ID        string `xml:"id,attr"`
-	MediaType string `xml:"media-type,attr"`
+	Href       string `xml:"href,attr"`
+	ID         string `xml:"id,attr"`
+	MediaType  string `xml:"media-type,attr"`
+	Properties string `xml:"properties,attr"` // EPUB3, such as "cover-image"
 }
 
 type EpubManifest struct {
@@ -327,7 +355,7 @@ func getEpubCoverImage(fp string) ([]byte, error) {
 	}
 
 	if opfFile == nil {
-		return nil, err
+		return nil, errors.New("no opf")
 	}
 
 	hopf, err := opfFile.Open()
@@ -354,19 +382,24 @@ func getEpubCoverImage(fp string) ([]byte, error) {
 		}
 	}
 
-	if len(opf.Metadata.Meta) > 0 { // prio 1: metadata ref
+	for _, item := range opf.Manifest.Items { // prio 0: EPUB3 manifest property
+		if slices.Contains(strings.Fields(item.Properties), "cover-image") && strings.HasPrefix(item.MediaType, "image") {
+			coverImageHref, _ = url.QueryUnescape(item.Href)
+			break
+		}
+	}
+
+	if coverImageHref == "" && len(opf.Metadata.Meta) > 0 { // prio 1: EPUB2 metadata ref
 		for _, meta := range opf.Metadata.Meta {
 			if meta.Name == "cover" {
 				coverImageHref = meta.Content
 				break
 			}
 		}
-	}
 
-	if coverImageHref != "" {
 		found := false
 		for _, item := range opf.Manifest.Items {
-			if item.ID == coverImageHref && strings.HasPrefix(item.MediaType, "image") {
+			if coverImageHref != "" && item.ID == coverImageHref && strings.HasPrefix(item.MediaType, "image") {
 				coverImageHref, _ = url.QueryUnescape(item.Href)
 				found = true
 				break
@@ -397,10 +430,20 @@ func getEpubCoverImage(fp string) ([]byte, error) {
 	}
 
 	if coverImageHref != "" {
+		// hrefs are relative to the opf: exact match first, substring match as a fallback
+		coverPath := path.Join(path.Dir(opfFile.Name), coverImageHref)
 		for _, f := range zipReader.File {
-			if strings.Contains(f.Name, coverImageHref) {
+			if f.Name == coverPath {
 				coverImageFile = f
 				break
+			}
+		}
+		if coverImageFile == nil {
+			for _, f := range zipReader.File {
+				if strings.Contains(f.Name, coverImageHref) {
+					coverImageFile = f
+					break
+				}
 			}
 		}
 	}
@@ -449,82 +492,165 @@ func getVipsPdfImage(pdfPath string, id int) ([]byte, error) {
 	return thumbnailBuf, nil
 }
 
-func getFitzDocImage(fp string, id int) ([]byte, error) {
-	var img image.Image
+// openDoc opens a document (MuPDF) within the concurrency limit; call the returned release when done.
+// Each document owns a separate MuPDF context with locking, distinct documents are safe to use concurrently;
+// a single document must not be shared across goroutines.
+func openDoc(fp string) (*mupdf.Doc, func(), error) {
+	fzSem <- struct{}{}
+	doc, err := mupdf.Open(fp)
+	if err != nil {
+		<-fzSem
+		return nil, nil, err
+	}
+	return doc, func() {
+		doc.Close()
+		<-fzSem
+	}, nil
+}
 
-	// https://github.com/gen2brain/go-fitz/issues/4
-	// locking all doc. ops is required
-	doc, err := fitz.New(fp)
+// docImagePage inspects page p, ok if the page is an image page (such as a cover): an image on a page
+// without text (regardless of the image's layout size), or an image covering most of a page with text
+func docImagePage(doc *mupdf.Doc, p int) (mupdf.PageInfo, bool, error) {
+	pi, err := doc.PageInfo(p)
+	if err != nil {
+		return pi, false, err
+	}
+	return pi, !pi.Image.Empty() && (!pi.HasText || pi.ImageFrac >= fzImageMinFrac), nil
+}
+
+// docImageDpi returns the render resolution for an image clip of the given width (points) targeting
+// targetPx pixels, but no more than the image's native resolution
+func docImageDpi(pi mupdf.PageInfo, targetPx float64) float64 {
+	dpi := targetPx * 72 / pi.Image.Dx()
+	if pi.ImageDpi > 0 {
+		dpi = min(dpi, pi.ImageDpi)
+	}
+	return min(max(dpi, fzThumbMinDpi), fzClipMaxDpi)
+}
+
+// docPageToVips renders page p at dpi into a vips image (RGB), limited to clip (points) unless empty;
+// a clipped image mostly made up of white padding (such as a small cover on a white canvas) is trimmed
+func docPageToVips(doc *mupdf.Doc, p int, dpi float64, clip mupdf.Rect) (*vips.Image, error) {
+	buf, w, h, err := doc.Render(p, dpi, clip)
+	if err != nil {
+		return nil, err
+	}
+	vi, err := vips.NewImageFromMemory(buf, w, h, 3)
 	if err != nil {
 		return nil, err
 	}
 
-	defer func() {
-		mu.Lock()
-		doc.Close()
-		mu.Unlock()
-	}()
-
-	mu.Lock()
-	pages := doc.NumPage()
-	mu.Unlock()
-
-	// following a very basic approach assuming cover representation within the first 3 pages
-	// much room for improvement handling non-trivial cases (via html parsing for example)
-	for i, j, p, l := 0, 2, 0, 0; i < pages; i++ {
-		mu.Lock()
-		html, err := doc.HTML(i, false)
-		mu.Unlock()
-		if err != nil || i==j {
-			if l > 10000 {
-				mu.Lock()
-				img, err = doc.Image(p)
-				mu.Unlock()
-				if err != nil {
-					return nil, err
-				}
-				fileInfos[id].cPage = p
-				break
-			}
-
-			mu.Lock()
-			img, err = doc.Image(0)
-			mu.Unlock()
-			if err != nil {
+	if !clip.Empty() {
+		left, top, tw, th, err := vi.FindTrim(nil)
+		if err == nil && tw > 0 && th > 0 && float64(tw*th) < fzTrimMaxFrac*float64(w*h) {
+			if err := vi.ExtractArea(left, top, tw, th); err != nil {
+				vi.Close()
 				return nil, err
-			}
-			break
-		} else {
-			_len := len(html)
-			if _len > l {
-				l, p = _len, i
 			}
 		}
 	}
-	if img == nil {
-		mu.Lock()
-		img, err = doc.Image(0)
-		mu.Unlock()
+	return vi, nil
+}
+
+func getMupdfDocImage(fp string, id int) ([]byte, error) {
+	doc, release, err := openDoc(fp)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	// following a very basic approach assuming cover representation within the first 2 pages:
+	// the first image page wins, otherwise the first non-blank page is used as is (such as a textual title page)
+	// pages are loaded individually, only laying out their chapter (instead of the entire document)
+	var pi mupdf.PageInfo
+	p, isImage, hasText := 0, false, false
+	for i := 0; i < 2; i++ {
+		info, ok, err := docImagePage(doc, i)
 		if err != nil {
+			if i == 0 {
+				return nil, err
+			}
+			break
+		}
+		if ok {
+			p, pi, isImage = i, info, true
+			break
+		}
+		if !hasText && (info.HasText || i == 0) { // blank first page is replaced by a textual one
+			p, pi, hasText = i, info, info.HasText
+		}
+	}
+	fileInfos[id].cPage = p
+
+	// image pages are clipped to the image; render at about twice the thumbnail width
+	// (in points; 72 dpi) leaving headroom for downscaling
+	var clip mupdf.Rect
+	dpi := fzThumbMaxDpi
+	if isImage {
+		clip = pi.Image
+		dpi = docImageDpi(pi, 2*float64(cfg.width))
+	} else if pi.W > 0 {
+		dpi = min(max(2*float64(cfg.width)*72/pi.W, fzThumbMinDpi), fzThumbMaxDpi)
+	}
+
+	vi, err := docPageToVips(doc, p, dpi, clip)
+	if err != nil {
+		return nil, err
+	}
+	defer vi.Close()
+
+	if err := vi.ThumbnailImage(int(cfg.width), &vips.ThumbnailImageOptions{ Height: 5000, }); err != nil {
+		return nil, err
+	}
+
+	return vi.JpegsaveBuffer(vipsJpegO)
+}
+
+// djvuBlank reports whether a packed RGB render is a single flat colour (such as a placeholder page);
+// scans carry noise, hence only (nearly) exact matches count
+func djvuBlank(buf []byte) bool {
+	if len(buf) < 3 {
+		return true
+	}
+	for i := 3; i < len(buf); i++ {
+		if d := int(buf[i]) - int(buf[i%3]); d > djvuBlankTol || d < -djvuBlankTol {
+			return false
+		}
+	}
+	return true
+}
+
+// getDjvuImage renders the cover page fit within maxW x maxH pixels: the first page, unless blank
+// (then the second); the page is kept in fileInfos[id].cPage. As a thumbnail it is rendered at about
+// twice the thumbnail width, leaving headroom for downscaling
+func getDjvuImage(fp string, id int, maxW, maxH int, thumbnail bool) ([]byte, error) {
+	djvuSem <- struct{}{}
+	p := fileInfos[id].cPage
+	buf, w, h, err := djvu.Render(fp, p, maxW, maxH)
+	if err == nil && p == 0 && djvuBlank(buf) {
+		if b, bw, bh, err := djvu.Render(fp, 1, maxW, maxH); err == nil {
+			buf, w, h = b, bw, bh
+			fileInfos[id].cPage = 1
+		}
+	}
+	<-djvuSem
+	if err != nil {
+		return nil, err
+	}
+
+	vi, err := vips.NewImageFromMemory(buf, w, h, 3)
+	if err != nil {
+		return nil, err
+	}
+	defer vi.Close()
+
+	if thumbnail {
+		if err := vi.ThumbnailImage(int(cfg.width), &vips.ThumbnailImageOptions{ Height: 5000, }); err != nil {
 			return nil, err
 		}
 	}
 
-	bounds := img.Bounds()
-	rgba := image.NewRGBA(bounds)
-	draw.Draw(rgba, bounds, img, bounds.Min, draw.Src)
-
-	vi, _ := vips.NewImageFromMemory(rgba.Pix, bounds.Dx(), bounds.Dy(), 4)
-	defer vi.Close()
-
-	buf, _ := vi.JpegsaveBuffer(vipsJpegO)
-
-	thumbnailBuf, err := getVipsFromBuffer(buf, true)
-	if err != nil {
-		return nil, err
-	}
-
-	return thumbnailBuf, nil
+	return vi.JpegsaveBuffer(vipsJpegO)
 }
 
 func getMobiCoverImage(fp string) ([]byte, error) {
@@ -653,7 +779,7 @@ func generateThumbnail(id int) ([]byte, string, error) {
 	case ".epub":
 		buf, err := getEpubCoverImage(fp)
 		if err != nil {
-			thumbnailBuf, err = getFitzDocImage(fp, id)
+			thumbnailBuf, err = getMupdfDocImage(fp, id)
 			if err != nil {
 				return nil, ct, err
 			}
@@ -667,7 +793,7 @@ func generateThumbnail(id int) ([]byte, string, error) {
 	case ".mobi", ".azw3", ".azw", ".azw4", ".pdb", ".prc":
 		buf, err := getMobiCoverImage(fp)
 		if err != nil {
-			thumbnailBuf, err = getFitzDocImage(fp, id)
+			thumbnailBuf, err = getMupdfDocImage(fp, id)
 			if err != nil {
 				return nil, ct, err
 			} 
@@ -681,6 +807,13 @@ func generateThumbnail(id int) ([]byte, string, error) {
 	case ".pdf":
 		var err error
 		thumbnailBuf, err = getVipsPdfImage(fp, id)
+		if err != nil {
+			return nil, ct, err
+		}
+
+	case ".djvu", ".djv":
+		var err error
+		thumbnailBuf, err = getDjvuImage(fp, id, 2*int(cfg.width), 0, true)
 		if err != nil {
 			return nil, ct, err
 		}
@@ -771,7 +904,7 @@ func imageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 _init:
-	// fitz retry, such as no image (textual only) in epub, via case redirect
+	// mupdf retry, such as no image (textual only) in epub, via case redirect
 	ext := ".__fz__"
 	if !jump {
 		ext = strings.ToLower(filepath.Ext(fp))
@@ -812,32 +945,34 @@ _init:
 			return
 		}
 
-	case ".__fz__":
-		doc, err := fitz.New(fp)
-		if err != nil {
-			http.Error(w, "Unable to open document: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		defer func() {
-			mu.Lock()
-			doc.Close()
-			mu.Unlock()
-		}()
-
-		mu.Lock()
-		img, err := doc.Image(fileInfos[id].cPage)
-		mu.Unlock()
+	case ".djvu", ".djv":
+		imgBuf, err = getDjvuImage(fp, id, djvuViewW, djvuViewH, false)
 		if err != nil {
 			http.Error(w, "Unable to extract image: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		bounds := img.Bounds()
-		rgba := image.NewRGBA(bounds)
-		draw.Draw(rgba, bounds, img, bounds.Min, draw.Src)
+	case ".__fz__":
+		doc, release, err := openDoc(fp)
+		if err != nil {
+			http.Error(w, "Unable to open document: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer release()
 
-		vi, _ := vips.NewImageFromMemory(rgba.Pix, bounds.Dx(), bounds.Dy(), 4)
+		// image pages are clipped to the image, rendered up to its native resolution
+		p := fileInfos[id].cPage
+		dpi, clip := fzViewDpi, mupdf.Rect{}
+		if pi, ok, err := docImagePage(doc, p); err == nil && ok {
+			clip = pi.Image
+			dpi = docImageDpi(pi, fzViewPx)
+		}
+
+		vi, err := docPageToVips(doc, p, dpi, clip)
+		if err != nil {
+			http.Error(w, "Unable to extract image: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
 		defer vi.Close()
 
 		imgBuf, err = vi.JpegsaveBuffer(vipsJpegO)
@@ -963,7 +1098,8 @@ func main() {
 		fmt.Printf("thumbnailer: %v\n", version)
 		fmt.Println("libvips:", vips.Version)
 		fmt.Println("libmobi:", mobi.Version())
-		fmt.Printf("FzVersion: %v\n", fitz.FzVersion)
+		fmt.Println("MuPDF:", mupdf.Version())
+		fmt.Println("DjVuLibre:", djvu.Version())
 		os.Exit(0)
 	}
 
@@ -1032,9 +1168,12 @@ func main() {
 		fmt.Fprintf(w, `
 </head>
 <body data-width="%d" data-fit="%t">
-<div class="menu%s" id="menu">&#9776;</div>
-<ul class="menu-list" id="menuList"></ul>
+<button type="button" class="menu-btn%s" id="menuBtn" title="Folders (m)" aria-expanded="false" aria-controls="menuPanel">&#9776;</button>
 <div class="menu-overlay" id="menuOverlay"></div>
+<nav class="menu-panel" id="menuPanel" aria-label="Folders">
+	<input type="search" id="menuFilter" placeholder="filter" autocomplete="off" spellcheck="false" />
+	<ul id="menuList"></ul>
+</nav>
 <div id="lightbox">
 	<div id="lightboxClose">&#x2716;</div>
 	<img id="lightboxImage" src="" />
@@ -1057,9 +1196,9 @@ func main() {
 				last = itm.isFile
 
 				if cfg.lsd {
-					fmt.Fprintf(w, `<li><img title="%s" data-id="%d" data-ct="%s" /><span class="name">%s</span></li>`, itm.Name, itm.ID, itm.cType, itm.Name)
+					fmt.Fprintf(w, `<li><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Name), itm.ID, itm.cType, html.EscapeString(itm.Name))
 				} else {
-					fmt.Fprintf(w, `<li><img title="%s" data-id="%d" data-ct="%s" /><span class="name">%s</span></li>`, itm.Path, itm.ID, itm.cType, itm.Name)
+					fmt.Fprintf(w, `<li><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Path), itm.ID, itm.cType, html.EscapeString(itm.Name))
 				}
 			} else if cfg.lsd {
 				if first {
@@ -1070,7 +1209,7 @@ func main() {
 				}
 				last = itm.isFile
 
-				fmt.Fprintf(w, `<li><div class="dir-container" id="%d"><span>%s</span></div></li>`, itm.ID, itm.Path)
+				fmt.Fprintf(w, `<li><div class="dir-container" id="%d"><span>%s</span></div></li>`, itm.ID, html.EscapeString(itm.Path))
 			}
 		}
 		fmt.Fprint(w, `</ul></body></html>`)

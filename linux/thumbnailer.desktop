@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=thumbnailer
+Comment=Thumbnail gallery for images and ebooks in the browser
+Exec=thumbnailer
+Icon=thumbnailer
+Categories=Graphics;Viewer;
+Terminal=true
