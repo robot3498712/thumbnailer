@@ -9,6 +9,8 @@ and https://github.com/bfabiszewski/libmobi for Mobipocket/Kindle, https://djvu.
 
 Windows (executable alongside DLLs) and Linux (AppImage), refer to BUILDING.md
 
+Screenshots: [wiki](../../wiki)
+
 
 ### Supported media formats
 
