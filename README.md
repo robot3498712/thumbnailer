@@ -1,6 +1,6 @@
 # thumbnailer cli
 
-## [0.3.0] (2026-12-04)
+## [0.3.1] (2026-12-05)
 
 Localhosted web app for displaying thumbnails in a grid layout. 
 
@@ -35,6 +35,8 @@ Refer to https://github.com/libvips/libvips/blob/master/libvips/foreign/magicklo
 
 * Click thumbnail to open lightbox
 
+* Large collections are split into pages of 1000 items (-ps; 0 for a single page), a folder is kept on one page where it fits
+
 #### Key bindings
 ##### Lightbox
 ```
@@ -59,6 +61,14 @@ mouseLeft	open image in new tab
 mouseRight	open file in native app
 
 m		folder menu (type to filter, up/down, enter to jump, esc to close)
+
+<- / ->		previous / next page
+
+tab		next thumbnail (shift+tab: previous), starting at the folder after a menu jump
+
+enter/space	open focused thumbnail in lightbox; closing it focuses the last image shown
+
+menu key	open focused thumbnail's file in native app (as mouseRight)
 ```
 
 #### Image Presets
@@ -79,6 +89,7 @@ There is a performance trade-off, albeit for non-local client (mobile device) a 
 
 * search / index via menu
 	* by extension / format
+	* cross-page search: find in page (ctrl+f) only covers the current page since pagination (-ps), item names on other pages aren't found
 
 * caching flag
 	* for example using sqlite
@@ -87,6 +98,9 @@ There is a performance trade-off, albeit for non-local client (mobile device) a 
 	* https://github.com/h2non/filetype.py
 
 * consider config defaults for ip:port and such
+
+* djvu: rare crash inside DjVuLibre (Windows; refcount on a freed object, likely a race between concurrent renders), not reproducible so far
+	* possible mitigation: one render at a time (djvuMaxDocs = 1)
 
 * raw image handling
 	* Most time is spent in dcraw, so performance isn't that much better than the previous solution with imagemagick.

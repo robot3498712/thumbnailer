@@ -196,7 +196,7 @@ go build -trimpath -ldflags="-s -w"
 
 
 # check via thumbnailer -vv
-	thumbnailer: 0.3.0
+	thumbnailer: 0.3.1
 	libvips: 8.19.0
 	libmobi: 0.12
 	MuPDF: 1.28.7
@@ -230,7 +230,7 @@ freetype, harfbuzz, fribidi, expat; linuxdeploy's excludelist); headless systems
 
 
 # check via thumbnailer-x86_64.AppImage -vv
-	thumbnailer: 0.3.0
+	thumbnailer: 0.3.1
 	libvips: 8.19.0
 	libmobi: 0.12
 	MuPDF: 1.28.7

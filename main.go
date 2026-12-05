@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"archive/zip"
+	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -21,9 +22,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -78,6 +80,8 @@ var (
 	fzSem = make(chan struct{}, fzMaxDocs)
 	djvuSem = make(chan struct{}, djvuMaxDocs)
 	fileInfos []FileInfo
+	pages     []Page
+	dirInfos  = []DirInfo{}
 
 	fileFormats = map[string]string{
 		"avif": "img",
@@ -161,6 +165,7 @@ type Config struct {
 	lsd     bool
 	open	bool
 	port    uint
+	ps      uint
 	pstr    string
 	resize  Preset
 	sa      bool
@@ -184,6 +189,22 @@ type FileInfo struct {
 	cType	string
 	Path    string
 	Name    string
+}
+
+// a page renders fileInfos[start:end]
+type Page struct {
+	start    int
+	end      int
+	cont     int  // index of the folder continued from the previous page (heading repeated), -1 if none
+	contPrev bool // first thumbnail group continues from the previous page (lightbox navigation)
+}
+
+// folder index for the menu, refer to /dirs
+type DirInfo struct {
+	Id    int    `json:"id"`
+	Path  string `json:"path"`
+	Count int    `json:"count"`
+	Page  int    `json:"page"`
 }
 
 type EpubItem struct {
@@ -222,104 +243,168 @@ func normExt(path string) string {
 	return ext
 }
 
-func walkDir(root string, d chan struct{}) (uint, error) {
-	var (
-		walk    func(string) error
-		idx     int = -1
-		dcnt    uint = 0
-		modTime int64
-	)
+// dirFile is a media file as listed by listDir (refer to walk_windows.go, walk_other.go)
+type dirFile struct {
+	name  string
+	cType string
+	mod   int64 // mod time (unix), if requested
+}
 
-	defer close(d)
-	walk = func(path string) error {
-		dirEntries, err := os.ReadDir(path)
-		if err != nil {
-			return err
-		}
-		var dirs []FileInfo
-		var files []FileInfo
+// dirNode is a scanned folder: its media files and subfolders, each in display order
+type dirNode struct {
+	path  string
+	files []dirFile
+	dirs  []*dirNode
+}
 
-		for _, entry := range dirEntries {
-			fullPath := filepath.Join(path, entry.Name())
-			if entry.IsDir() {
-				if !cfg.cd {
-					dirs = append(dirs, FileInfo{Path: fullPath, Name: "", isFile: false})
-				}
-			} else {
-				cType, ok := fileFormats[normExt(fullPath)]
-				if !ok { continue }
+// scan progress: folders read, media files found
+var scanned struct{ dirs, files atomic.Int64 }
 
-				if cfg.sa || cfg.sd {
-					fi, _ := os.Stat(fullPath)
-					modTime = fi.ModTime().Unix()
-				}
-				files = append(files, FileInfo{Path: fullPath, Name: entry.Name(), isFile: true, cType: cType, cPage: 0, modTime: modTime})
+// sortByName sorts case-insensitively, lower-casing each name once
+func sortByName[T any](s []T, name func(T) string) {
+	type keyed struct {
+		key string
+		v   T
+	}
+	k := make([]keyed, len(s))
+	for i, v := range s {
+		k[i] = keyed{strings.ToLower(name(v)), v}
+	}
+	slices.SortFunc(k, func(a, b keyed) int { return strings.Compare(a.key, b.key) })
+	for i := range k {
+		s[i] = k[i].v
+	}
+}
+
+// sortByDate sorts by mod time if configured (-sd, -sa); stable, equal times keep their order (by name)
+func sortByDate[T any](s []T, mod func(T) int64) {
+	if cfg.sd || cfg.sa {
+		slices.SortStableFunc(s, func(a, b T) int {
+			if cfg.sd {
+				return cmp.Compare(mod(b), mod(a))
 			}
-		}
-
-		if len(files) > 0 { // directories without relevant media are skipped
-			if !cfg.flat {
-				if cfg.sh {
-					rand.Shuffle(len(files), func(i, j int) { files[i], files[j] = files[j], files[i] })
-				} else if cfg.sd {
-					sort.Slice(files, func(i, j int) bool { return files[i].modTime > files[j].modTime })
-				} else if cfg.sa {
-					sort.Slice(files, func(i, j int) bool { return files[i].modTime < files[j].modTime })
-				} else {
-					sort.Slice(files, func(i, j int) bool { return strings.ToLower(files[i].Path) < strings.ToLower(files[j].Path) })
-				}
-			}
-			 idx++
-			dcnt++
-			fileInfos = append(fileInfos, FileInfo{ID: idx, Path: path, Name: "", isFile: false})
-
-			for _, file := range files {
-				idx++
-				file.ID = idx
-				fileInfos = append(fileInfos, file)
-			}
-		}
-
-		sort.Slice(dirs, func(i, j int) bool {
-			return strings.ToLower(dirs[i].Path) < strings.ToLower(dirs[j].Path)
+			return cmp.Compare(mod(a), mod(b))
 		})
-		for _, dir := range dirs {
-			if err := walk(dir.Path); err != nil {
-				continue // typically "Access denied."
-			}
-		}
-		return nil
-	} // end walk()
+	}
+}
 
+// scan lists the tree below n. Subfolders are scanned in parallel, bounded by sem (inline once all
+// workers are busy); the tree keeps the order. Unreadable subfolders (typically "Access denied.") are skipped.
+func (n *dirNode) scan(sem chan struct{}) error {
+	dirs, files, err := listDir(n.path, cfg.sa || cfg.sd)
+	if err != nil {
+		return err
+	}
+	scanned.dirs.Add(1)
+	scanned.files.Add(int64(len(files)))
+
+	if !cfg.flat {
+		if cfg.sh {
+			rand.Shuffle(len(files), func(i, j int) { files[i], files[j] = files[j], files[i] })
+		} else {
+			sortByName(files, func(f dirFile) string { return f.name })
+			sortByDate(files, func(f dirFile) int64 { return f.mod })
+		}
+	}
+	n.files = files
+
+	if cfg.cd {
+		return nil
+	}
+	sortByName(dirs, func(d string) string { return d })
+	var wg sync.WaitGroup
+	for _, d := range dirs {
+		sub := &dirNode{path: filepath.Join(n.path, d)}
+		n.dirs = append(n.dirs, sub)
+		select {
+		case sem <- struct{}{}:
+			wg.Go(func() { sub.scan(sem); <-sem })
+		default:
+			sub.scan(sem)
+		}
+	}
+	wg.Wait()
+	return nil
+}
+
+// flatten appends the tree to fileInfos (folders without media are skipped), returns the folder count
+func (n *dirNode) flatten() (dcnt uint) {
+	if len(n.files) > 0 {
+		dcnt++
+		fileInfos = append(fileInfos, FileInfo{ID: len(fileInfos), Path: n.path})
+		for _, f := range n.files {
+			fileInfos = append(fileInfos, FileInfo{ID: len(fileInfos), isFile: true, Path: filepath.Join(n.path, f.name), Name: f.name, cType: f.cType, modTime: f.mod})
+		}
+	}
+	for _, d := range n.dirs {
+		dcnt += d.flatten()
+	}
+	return dcnt
+}
+
+func walkDir(root string, d chan struct{}) (uint, error) {
+	defer close(d)
 
 	if inf, err := os.Stat(root); err != nil || !inf.IsDir() {
 		return 0, errors.New("invalid path (not a directory)")
 	}
-	if err := walk(root); err != nil {
+	tree := &dirNode{path: root}
+	if err := tree.scan(make(chan struct{}, runtime.NumCPU())); err != nil {
 		return 0, err
 	}
+	dcnt := tree.flatten()
 
 	if cfg.flat {
 		if cfg.sh {
-			rand.Shuffle(len(fileInfos), func(i, j int) {
-				fileInfos[i], fileInfos[j] = fileInfos[j], fileInfos[i]
-				fileInfos[i].ID, fileInfos[j].ID = fileInfos[j].ID, fileInfos[i].ID
-			})
-			goto _eoflat
-		} else if cfg.sd {
-			sort.Slice(fileInfos, func(i, j int) bool { return fileInfos[i].modTime > fileInfos[j].modTime })
-		} else if cfg.sa {
-			sort.Slice(fileInfos, func(i, j int) bool { return fileInfos[i].modTime < fileInfos[j].modTime })
+			rand.Shuffle(len(fileInfos), func(i, j int) { fileInfos[i], fileInfos[j] = fileInfos[j], fileInfos[i] })
 		} else {
-			sort.Slice(fileInfos, func(i, j int) bool { return strings.ToLower(fileInfos[i].Path) < strings.ToLower(fileInfos[j].Path) })
+			sortByName(fileInfos, func(f FileInfo) string { return f.Path })
+			sortByDate(fileInfos, func(f FileInfo) int64 { return f.modTime })
 		}
-		for i, _ := range fileInfos {
+		for i := range fileInfos {
 			fileInfos[i].ID = i
 		}
-_eoflat:
 	}
 
 	return dcnt, nil
+}
+
+// splits fileInfos into pages of up to size files (0: single page); a folder starts a new page unless it fits
+// onto the current one, a folder larger than a page is split (its heading repeated on the following pages)
+func paginate(size int) {
+	cur := Page{cont: -1}
+	n, dir := 0, -1
+
+	brk := func(i int, cont int) {
+		cur.end = i
+		pages = append(pages, cur)
+		// without folder headings, consecutive thumbnail groups render as one
+		cur = Page{start: i, cont: cont, contPrev: cont >= 0 || cfg.flat || !cfg.lsd}
+		n = 0
+	}
+
+	for i, itm := range fileInfos {
+		if !itm.isFile {
+			if cfg.flat { continue }
+
+			g := 0
+			for j := i + 1; j < len(fileInfos) && fileInfos[j].isFile; j++ { g++ }
+			if size > 0 && n > 0 && n+g > size {
+				brk(i, -1)
+			}
+			dir = i
+			dirInfos = append(dirInfos, DirInfo{Id: itm.ID, Path: itm.Path, Count: g, Page: len(pages) + 1})
+			continue
+		}
+		if size > 0 && n == size {
+			c := -1
+			if !cfg.flat { c = dir }
+			brk(i, c)
+		}
+		n++
+	}
+	cur.end = len(fileInfos)
+	pages = append(pages, cur)
 }
 
 func getEpubCoverImage(fp string) ([]byte, error) {
@@ -1041,8 +1126,23 @@ func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write(buf)
 }
 
+// thousands formats n with thousands separators
+func thousands(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
+}
+
+func scanProgress() string {
+	return fmt.Sprintf("%s files in %s folders", thousands(scanned.files.Load()), thousands(scanned.dirs.Load()))
+}
+
+// spin shows the indexing progress until d is closed
 func spin(d <-chan struct{}) {
 	s := spinner.New(spinner.CharSets[14], 100*time.Millisecond)
+	s.PreUpdate = func(s *spinner.Spinner) { s.Suffix = " Indexing " + scanProgress() }
 
 	// cursor tuning
 	fmt.Print("\033[?25l")
@@ -1051,7 +1151,6 @@ func spin(d <-chan struct{}) {
 		s.Stop()
 	}()
 
-	s.Suffix = " Indexing"
 	s.Start()
 	<-d
 }
@@ -1069,6 +1168,7 @@ func main() {
 	flag.BoolVar(&cfg.lsd, "lsd", true, "list all directories (including empty)")
 	flag.BoolVar(&cfg.open, "o", false, "open webbrowser")
 	flag.UintVar(&cfg.port, "p", 8989, "bind port")
+	flag.UintVar(&cfg.ps, "ps", 1000, "items per page (0: single page)")
 	flag.StringVar(&cfg.pstr, "preset", "none", "resize preset: none, hd, 4k")
 	flag.BoolVar(&cfg.sa, "sa", false, "sort files by mod time asc")
 	flag.BoolVar(&cfg.sd, "sd", false, "sort files by mod time desc")
@@ -1119,6 +1219,7 @@ func main() {
 	 res := make(chan uint)
 	errc := make(chan error, 1)
 	var dcnt uint
+	start := time.Now()
 
 	go func() {
 		p, err := filepath.Abs(os.Args[len(os.Args)-1])
@@ -1137,6 +1238,7 @@ func main() {
 	spin(d)
 	select {
 		case dcnt = <-res:
+			fmt.Printf("\r\033[KIndexed %s (%.1f s)\n", scanProgress(), time.Since(start).Seconds())
 		case err := <-errc:
 			fmt.Println(err)
 			os.Exit(1)
@@ -1145,13 +1247,39 @@ func main() {
 	cssHidden := ""
 	if !cfg.lsd || dcnt < 2 { cssHidden = " hidden" }
 
+	paginate(int(cfg.ps))
+
 	http.Handle("/static/", http.FileServer(http.FS(staticFS)))
 
 	http.HandleFunc("/thumbnail/", thumbnailHandler)
 	http.HandleFunc("/image/", imageHandler)
 	http.HandleFunc("/context/", contextHandler)
 
+	http.HandleFunc("/dirs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(dirInfos)
+	})
+
+	// first, previous, position, next, last
+	pager := func(k, n int) string {
+		if n < 2 { return "" }
+		link := func(p int, s, title string) string {
+			if p < 1 || p > n || p == k {
+				return fmt.Sprintf(`<span class="off">%s</span>`, s)
+			}
+			return fmt.Sprintf(`<a href="?page=%d" title="%s">%s</a>`, p, title, s)
+		}
+		return fmt.Sprintf(`<nav class="pager">%s%s<span class="pos">%d / %d</span>%s%s</nav>`,
+			link(1, "&laquo;", "first"), link(k-1, "&lsaquo;", "previous"), k, n, link(k+1, "&rsaquo;", "next"), link(n, "&raquo;", "last"))
+	}
+
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		k := 1
+		if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil { k = v }
+		k = max(1, min(k, len(pages)))
+		pg := pages[k-1]
+		contNext := k < len(pages) && pages[k].contPrev
+
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, `<!doctype html>
 <html>
@@ -1167,7 +1295,7 @@ func main() {
 
 		fmt.Fprintf(w, `
 </head>
-<body data-width="%d" data-fit="%t">
+<body data-width="%d" data-fit="%t" data-page="%d" data-cont-prev="%t" data-cont-next="%t">
 <button type="button" class="menu-btn%s" id="menuBtn" title="Folders (m)" aria-expanded="false" aria-controls="menuPanel">&#9776;</button>
 <div class="menu-overlay" id="menuOverlay"></div>
 <nav class="menu-panel" id="menuPanel" aria-label="Folders">
@@ -1180,12 +1308,19 @@ func main() {
 </div>
 <div id="btn-top"><a href="#" class="btn-top"></a></div>
 <div id="btn-mode"><a href="javascript:void(0)"></a></div>
-`, cfg.width, cfg.fit, cssHidden)
+%s
+`, cfg.width, cfg.fit, k, pg.contPrev, contNext, cssHidden, pager(k, len(pages)))
 
 		first := true
 		var last bool
 
-		for _, itm := range fileInfos {
+		// folder continued from the previous page
+		if pg.cont >= 0 && cfg.lsd {
+			fmt.Fprintf(w, `<ul class="stretch"><li><div class="dir-container cont" data-dir="%d"><span>%s</span></div></li>`, fileInfos[pg.cont].ID, html.EscapeString(fileInfos[pg.cont].Path))
+			first = false
+		}
+
+		for _, itm := range fileInfos[pg.start:pg.end] {
 			if itm.isFile {
 				if first {
 					fmt.Fprint(w, `<ul class="flex">`)
@@ -1196,9 +1331,9 @@ func main() {
 				last = itm.isFile
 
 				if cfg.lsd {
-					fmt.Fprintf(w, `<li><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Name), itm.ID, itm.cType, html.EscapeString(itm.Name))
+					fmt.Fprintf(w, `<li tabindex="0"><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Name), itm.ID, itm.cType, html.EscapeString(itm.Name))
 				} else {
-					fmt.Fprintf(w, `<li><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Path), itm.ID, itm.cType, html.EscapeString(itm.Name))
+					fmt.Fprintf(w, `<li tabindex="0"><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Path), itm.ID, itm.cType, html.EscapeString(itm.Name))
 				}
 			} else if cfg.lsd {
 				if first {
@@ -1209,7 +1344,7 @@ func main() {
 				}
 				last = itm.isFile
 
-				fmt.Fprintf(w, `<li><div class="dir-container" id="%d"><span>%s</span></div></li>`, itm.ID, html.EscapeString(itm.Path))
+				fmt.Fprintf(w, `<li><div class="dir-container" id="%d" data-dir="%d"><span>%s</span></div></li>`, itm.ID, itm.ID, html.EscapeString(itm.Path))
 			}
 		}
 		fmt.Fprint(w, `</ul></body></html>`)

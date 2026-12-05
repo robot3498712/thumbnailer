@@ -14,6 +14,7 @@ document.addEventListener("DOMContentLoaded", ev => {
 
 	const dWidth = document.body.dataset.width;
 	const dFit = document.body.dataset.fit == "true";
+	const page = parseInt(document.body.dataset.page, 10);
 	const maxHeight = window.innerHeight * 0.85;
 
     const images = document.querySelectorAll('ul.flex li img');
@@ -145,6 +146,31 @@ document.addEventListener("DOMContentLoaded", ev => {
 		}, { once: true });
 	};
 
+	// lightbox across a page boundary, where a thumbnail group (folder) continues on the adjacent page
+	const flexLists = document.querySelectorAll("ul.flex");
+	const pageTurn = (el, next) => {
+		const ul = el.parentElement;
+		if (next && document.body.dataset.contNext == "true" && ul === flexLists[flexLists.length - 1]) {
+			location.assign(`?page=${page + 1}&lb=first`);
+		} else if (!next && document.body.dataset.contPrev == "true" && ul === flexLists[0]) {
+			location.assign(`?page=${page - 1}&lb=last`);
+		}
+	};
+
+	// arrow right / left: next / previous page (pager links); not while the lightbox or menu takes the keys
+	document.addEventListener("keydown", ev => {
+		const rel = { ArrowRight: "next", ArrowLeft: "previous" }[ev.key];
+		if (!rel || ev.defaultPrevented || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+		if (lightbox.style.display === "flex" || ev.target.closest?.("input, textarea")) return;
+		if (document.getElementById("menuPanel").classList.contains("open")) return;
+
+		const link = document.querySelector(`nav.pager a[title="${rel}"]`);
+		if (link) {
+			ev.preventDefault();
+			location.assign(link.href);
+		}
+	});
+
 	lightboxImage.onload = () => {
 		void lightboxImage.offsetHeight; // force re-flow
 	};
@@ -157,44 +183,55 @@ document.addEventListener("DOMContentLoaded", ev => {
 		lightboxImage.src = `/image/${lightboxImage.dataset.id}?retry=1`;
 	};
 
+	// closes the lightbox; focus moves to the tile of the image shown last (keyboard navigation continues there)
+	const closeLightbox = () => {
+		lightbox.style.display = 'none';
+		const tile = document.querySelector(`ul.flex li img[data-id='${lightboxImage.dataset.id}']`)?.parentElement;
+		if (tile) {
+			tile.focus({ preventScroll: true });
+			tile.scrollIntoView({ block: "nearest" });
+		}
+	};
+
 	// attach handlers
 	// lightbox -> new tab
 	document.getElementById("lightboxImage").addEventListener("click", e => {
 		window.open(e.target.src, "_blank");
-		lightbox.style.display = 'none';
+		closeLightbox();
 	});
 
-    images.forEach(img => {
-		// lazy-loading
-		observer.observe(img);
+	// lazy-loading
+	images.forEach(img => observer.observe(img));
 
-		// lightbox
-		img.parentNode.addEventListener('click', ev => {
-			ev.preventDefault();
-			openLightbox(img);
+	// thumbnails: one handler each for all tiles
+	// click a tile -> lightbox
+	document.addEventListener("click", ev => {
+		const tile = ev.target.closest("ul.flex li");
+		if (!tile) return;
+		ev.preventDefault();
+		openLightbox(tile.querySelector("img"));
+	});
+
+	// right-click a thumbnail (or the context menu key on a focused tile) -> open in native app
+	document.addEventListener("contextmenu", ev => {
+		const img = ev.target.closest?.("ul.flex li")?.querySelector("img");
+		if (!img) return;
+		ev.preventDefault();
+		fetch("/context/", {
+			method: "POST",
+			headers: {"Content-Type": "application/json"},
+			body: JSON.stringify({id: parseInt(img.dataset.id, 10)})
+		})
+		.then(response => response.json())
+		.catch(error => {
+			console.error("Context open -> Error:", error);
 		});
-
-		// right-click
-        img.addEventListener("contextmenu", ev => {
-			ev.preventDefault();
-            fetch("/context/", {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({id: parseInt(img.dataset.id, 10)})
-            })
-            .then(response => response.json())
-            .catch(error => {
-                console.error("Context open -> Error:", error);
-            });
-        });
-    });
-
-	lightboxClose.addEventListener('click', () => {
-		lightbox.style.display = 'none';
 	});
+
+	lightboxClose.addEventListener('click', closeLightbox);
 
 	lightbox.addEventListener('click', ev => {
-		if (ev.target === lightbox) lightbox.style.display = 'none';
+		if (ev.target === lightbox) closeLightbox();
 	});
 
 	// lighbox keys
@@ -210,10 +247,12 @@ document.addEventListener("DOMContentLoaded", ev => {
 			case ev.key === "ArrowRight":
 				ev.preventDefault();
 				nextListItem = el.nextElementSibling;
+				if (!nextListItem) pageTurn(el, true);
 				break;
 			case ev.key === "ArrowLeft":
 				ev.preventDefault();
 				nextListItem = el.previousElementSibling;
+				if (!nextListItem) pageTurn(el, false);
 				break;
 			case ev.key === "l":
 			case ev.key === "r":
@@ -236,12 +275,21 @@ document.addEventListener("DOMContentLoaded", ev => {
 				break;
 			default:
 				ev.preventDefault();
-				lightbox.style.display = 'none';
+				closeLightbox();
 				return;
 		}
 
 		if (nextListItem) {
 			openLightbox(nextListItem.querySelector("img"));
+		}
+	});
+
+	// Enter / Space on a focused tile -> lightbox (registered after the lightbox keys, which handle the key while open)
+	document.addEventListener("keydown", ev => {
+		if (ev.defaultPrevented || (ev.key !== "Enter" && ev.key !== " ")) return;
+		if (ev.target.matches?.("ul.flex li")) {
+			ev.preventDefault();
+			openLightbox(ev.target.querySelector("img"));
 		}
 	});
 
@@ -380,6 +428,19 @@ document.addEventListener("DOMContentLoaded", ev => {
 		lastMouseY = 0;
 	});
 
+	// arrived via pageTurn(): open the first / last item of this page
+	const params = new URLSearchParams(location.search);
+	const lb = params.get("lb");
+	if (lb) {
+		params.delete("lb");
+		history.replaceState(null, "", `?${params}${location.hash}`);
+		const img = lb == "last" ? images[images.length - 1] : images[0];
+		if (img) {
+			img.parentNode.scrollIntoView({ block: "center" });
+			openLightbox(img);
+		}
+	}
+
 	document.getElementById("btn-mode").addEventListener("click", e => {
 		let result = document.body.classList.toggle("light");
 		localStorage.scheme = result ? "light" : "dark";
@@ -420,45 +481,49 @@ document.addEventListener("DOMContentLoaded", ev => {
 	const menuOverlay = document.getElementById("menuOverlay");
 	const menuFilter = document.getElementById("menuFilter");
 	const menuList = document.getElementById("menuList");
-	const dirs = [...document.querySelectorAll(".dir-container")];
+	// folder headings on this page (a folder continued from the previous page repeats its heading)
+	const headings = [...document.querySelectorAll(".dir-container")];
 
-	if (!menuBtn.classList.contains("hidden") && dirs.length) {
-		const root = dirs[0].querySelector("span").textContent;
+	if (!menuBtn.classList.contains("hidden") && headings.length) {
+		let entries = null; // folder index of all pages (/dirs), fetched and built on first open
+		let entryById = null;
+		let building = null;
 		let activeEntry = null;
 
-		const entries = dirs.map((dir, i) => {
-			const full = dir.querySelector("span").textContent;
-			const rel = i == 0 || !full.startsWith(root) ? "" : full.slice(root.length).replace(/^[\\/]+/, "");
-			const leaf = (rel || full).split(/[\\/]/).filter(Boolean).pop() || full;
-			const parent = rel ? rel.slice(0, rel.length - leaf.length) : "";
+		const build = async () => {
+			const dirs = await (await fetch("/dirs")).json();
+			const root = dirs.length ? dirs[0].path : "";
 
-			// items: files listed right after this dir (none if followed by another dir)
-			const li = dir.closest("li");
-			const ul = li.nextElementSibling ? null : li.parentElement.nextElementSibling;
-			const count = ul && ul.classList.contains("flex") ? ul.children.length : 0;
+			entries = dirs.map((dir, i) => {
+				const full = dir.path;
+				const rel = i == 0 || !full.startsWith(root) ? "" : full.slice(root.length).replace(/^[\\/]+/, "");
+				const leaf = (rel || full).split(/[\\/]/).filter(Boolean).pop() || full;
+				const parent = rel ? rel.slice(0, rel.length - leaf.length) : "";
+				const count = dir.count;
 
-			const item = document.createElement("li");
-			item.title = full;
-			const name = document.createElement("span");
-			name.className = "dir-path";
-			if (parent) {
-				const p = document.createElement("span");
-				p.className = "dir-parent";
-				p.textContent = parent;
-				name.append(p);
-			}
-			name.append(leaf);
-			const cnt = document.createElement("span");
-			cnt.className = "dir-count";
-			cnt.textContent = count || "";
-			if (!count) item.classList.add("empty");
-			item.append(name, cnt);
-			menuList.append(item);
+				const item = document.createElement("li");
+				item.title = full;
+				item.dataset.i = i;
+				const name = document.createElement("span");
+				name.className = "dir-path";
+				if (parent) {
+					const p = document.createElement("span");
+					p.className = "dir-parent";
+					p.textContent = parent;
+					name.append(p);
+				}
+				name.append(leaf);
+				const cnt = document.createElement("span");
+				cnt.className = "dir-count";
+				cnt.textContent = count || "";
+				if (!count) item.classList.add("empty");
+				item.append(name, cnt);
+				menuList.append(item);
 
-			const entry = { dir, item, text: (rel || leaf).toLowerCase() };
-			item.addEventListener("click", () => jump(entry));
-			return entry;
-		});
+				return { id: dir.id, page: dir.page, item, text: (rel || leaf).toLowerCase() };
+			});
+			entryById = new Map(entries.map(e => [e.id, e]));
+		};
 
 		const isOpen = () => menuPanel.classList.contains("open");
 
@@ -471,14 +536,14 @@ document.addEventListener("DOMContentLoaded", ev => {
 			}
 		};
 
-		// last dir heading at or above the top of the viewport
+		// last dir heading on this page at or above the top of the viewport
 		const currentEntry = () => {
-			let cur = entries[0];
-			for (const e of entries) {
-				if (e.dir.getBoundingClientRect().top > 60) break;
-				cur = e;
+			let cur = headings[0];
+			for (const h of headings) {
+				if (h.getBoundingClientRect().top > 60) break;
+				cur = h;
 			}
-			return cur;
+			return entryById.get(parseInt(cur.dataset.dir, 10)) || entries[0];
 		};
 
 		const applyFilter = () => {
@@ -491,7 +556,9 @@ document.addEventListener("DOMContentLoaded", ev => {
 			setActive(first);
 		};
 
-		const openMenu = () => {
+		const openMenu = async () => {
+			if (!entries) await (building ??= build());
+			if (!entries.length || isOpen()) return;
 			const cur = currentEntry();
 			entries.forEach(e => e.item.classList.toggle("current", e === cur));
 			menuFilter.value = "";
@@ -514,15 +581,25 @@ document.addEventListener("DOMContentLoaded", ev => {
 			menuFilter.blur();
 		};
 
-		// instant jump (no smooth scrolling: only the target area loads its images)
+		// instant jump (no smooth scrolling: only the target area loads its images); folders on another page via #id
 		const jump = entry => {
 			closeMenu();
-			entry.dir.scrollIntoView({ block: "start" });
+			const dir = document.getElementById(entry.id);
+			if (entry.page == page && dir) {
+				dir.scrollIntoView({ block: "start" });
+				// Tab continues from here (as after a jump to another page, via #id)
+				dir.tabIndex = -1;
+				dir.focus({ preventScroll: true });
+			} else location.assign(`?page=${entry.page}#${entry.id}`);
 		};
 
 		menuBtn.addEventListener("click", () => isOpen() ? closeMenu() : openMenu());
 		menuOverlay.addEventListener("click", closeMenu);
 		menuFilter.addEventListener("input", applyFilter);
+		menuList.addEventListener("click", ev => {
+			const item = ev.target.closest("li");
+			if (item) jump(entries[item.dataset.i]);
+		});
 
 		document.addEventListener("keydown", ev => {
 			if (ev.defaultPrevented) return; // handled by lightbox
