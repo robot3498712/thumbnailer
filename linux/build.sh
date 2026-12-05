@@ -45,7 +45,9 @@ fi
 # AppDir
 mkdir -p "$APPDIR/usr/lib/ImageMagick/coders" "$APPDIR/usr/etc"
 IM=$(pkg-config --variable=libdir MagickCore-6.Q16)/ImageMagick-$(pkg-config --modversion MagickCore-6.Q16 | cut -d. -f1-3)
-cp "$IM"/modules-Q16/coders/bmp.{so,la} "$APPDIR/usr/lib/ImageMagick/coders/"
+for c in bmp psd tga icon png; do # png: png compressed icons (ico)
+	cp "$IM"/modules-Q16/coders/$c.{so,la} "$APPDIR/usr/lib/ImageMagick/coders/"
+done
 cp -r /etc/ImageMagick-6 "$APPDIR/usr/etc/"
 vips thumbnail static/favicon.ico "$B/thumbnailer.png" 256
 

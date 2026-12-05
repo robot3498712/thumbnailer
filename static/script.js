@@ -100,6 +100,17 @@ document.addEventListener("DOMContentLoaded", ev => {
 				});
 			}
 		}
+
+		// no thumbnail (such as an unsupported variant): placeholder with the file name instead of the loading tile;
+		// the name is drawn via css (attr), so find in page only matches the hidden span.name as for every tile
+		img.onerror = () => {
+			const label = document.createElement("div");
+			label.className = "failed";
+			label.dataset.name = img.title;
+			img.hidden = true;
+			container.style.minHeight = '0px';
+			container.insertBefore(label, img);
+		}
 		observer.unobserve(entry.target);
 	};
 

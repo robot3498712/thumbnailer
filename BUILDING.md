@@ -161,6 +161,21 @@ Linux: links the system library via pkg-config (ddjvuapi).
 ```
 
 
+## LibRaw (go-libraw)
+
+```
+go-libraw is a minimal in-tree binding to LibRaw, used to extract the preview images embedded in camera raw files,
+else to decode the sensor data at half size (libvips' dcrawload only decodes at full size, which takes seconds, and its
+output is dark). LibRaw itself ships with libvips (libraw_r-25.dll).
+
+copy the LibRaw headers matching the dll (as of writing 0.22.3, refer to libraw_version.h), such as from the msys2 package
+mingw-w64-ucrt-x86_64-libraw (include/libraw), into thumbnailer/go-libraw/vendor/libraw/include/libraw
+copy vips-dev-8.19/lib/libraw_r.lib into thumbnailer/go-libraw/vendor/libraw/lib
+
+Linux: links the system library via pkg-config (libraw_r; Debian 12: 0.20.2).
+```
+
+
 ## MuPDF (go-mupdf)
 
 ```
@@ -196,9 +211,10 @@ go build -trimpath -ldflags="-s -w"
 
 
 # check via thumbnailer -vv
-	thumbnailer: 0.3.1
+	thumbnailer: 0.3.2
 	libvips: 8.19.0
 	libmobi: 0.12
+	LibRaw: 0.22.3-Release
 	MuPDF: 1.28.7
 	DjVuLibre: 3.5.29
 ```
@@ -210,7 +226,7 @@ go build -trimpath -ldflags="-s -w"
 Built in a Debian 12 container (glibc 2.36: runs on systems with glibc >= 2.36, such as Debian 12+, Ubuntu 24.04+),
 on WSL2 or any Linux host with docker; nothing is installed on the host itself.
 
-linux/Dockerfile   build image: Debian 12 packages (libvips dependencies, DjVuLibre), Go, and built from source:
+linux/Dockerfile   build image: Debian 12 packages (libvips dependencies, DjVuLibre, LibRaw), Go, and built from source:
                    highway, libjxl, dav1d, libde265, libheif (decoding only, no plugins), libvips (no modules,
                    only the loaders used; BMP via ImageMagick 6); sources pinned by version and sha256
 linux/build.sh     runs in the container: libmobi (static, from go-mobi/vendor), go build, AppImage (linuxdeploy,
@@ -230,9 +246,10 @@ freetype, harfbuzz, fribidi, expat; linuxdeploy's excludelist); headless systems
 
 
 # check via thumbnailer-x86_64.AppImage -vv
-	thumbnailer: 0.3.1
+	thumbnailer: 0.3.2
 	libvips: 8.19.0
 	libmobi: 0.12
+	LibRaw: 0.20.2-Release
 	MuPDF: 1.28.7
 	DjVuLibre: 3.5.28
 ```

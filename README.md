@@ -1,6 +1,6 @@
 # thumbnailer cli
 
-## [0.3.1] (2026-12-05)
+## [0.3.2] (2026-12-05)
 
 Localhosted web app for displaying thumbnails in a grid layout. 
 
@@ -12,10 +12,16 @@ Windows (executable alongside DLLs) and Linux (AppImage), refer to BUILDING.md
 
 ### Supported media formats
 
-* jpeg, png, gif, webp, bmp, heic, avif, svg, tiff, jp2, jxl
-* pdf, epub, mobi, azw3, djvu
-* [untested] azw, azw4, pdb, prc
-* [slow] raw image formats
+* jpeg (jpg, jpe, jfif), png, gif, webp, bmp, heic (heif, hif), avif, svg, svgz, tiff (tif), jp2, j2k, jxl
+* psd, tga, ico (via ImageMagick; psd: the flattened image)
+* pdf, epub, mobi, azw3, azw, prc, pdb, djvu
+	* pdb is a generic Palm container: only Mobipocket and PalmDOC content is supported, not eReader, zTXT, Plucker and others
+* [untested] azw4
+* DRM is not supported, by design
+* raw image formats, via the embedded camera preview, else the sensor data decoded at half size (LibRaw; full size for small sensors)
+	* [unsupported] x3f (Sigma Foveon), not supported by LibRaw
+	* [unsupported] ari (ARRIRAW): the Alexa Mini sample tested isn't read by LibRaw 0.22 (Windows); the AppImage (LibRaw 0.20) decodes it, ungraded (flat)
+	* [untested] fff, cap, cin, k25, mdc, ori, pxn
 
 
 ### Module notes
@@ -78,6 +84,7 @@ none	the default, no resizing
 hd		target 1080p (~2 MP)
 4k		target 2160p (~8 MP)
 
+Presets only shrink images larger than the target; smaller ones (such as small raw previews) are served as they are.
 There is a performance trade-off, albeit for non-local client (mobile device) a recode might serve more efficiently.
 ```
 
@@ -103,7 +110,7 @@ There is a performance trade-off, albeit for non-local client (mobile device) a 
 	* possible mitigation: one render at a time (djvuMaxDocs = 1)
 
 * raw image handling
-	* Most time is spent in dcraw, so performance isn't that much better than the previous solution with imagemagick.
+	* files without a sufficient embedded preview (such as DNG with a small one) are decoded from the sensor data, at half size a fraction of a second, at full size seconds
 	* https://www.libvips.org/2025/12/04/What's-new-in-8.18.html
 
 * ui option, such as luart [ in a custom repo ]

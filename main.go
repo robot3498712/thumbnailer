@@ -3,6 +3,8 @@ package main
 import (
 	"embed"
 	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"cmp"
 	"encoding/json"
 	"encoding/xml"
@@ -10,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"html"
+	"io"
 	"io/ioutil"
 	"math/rand"
 	"net"
@@ -32,6 +35,7 @@ import (
 	"github.com/briandowns/spinner"
 
 	djvu "thumbnailer/go-djvu"
+	libraw "thumbnailer/go-libraw"
 	mobi "thumbnailer/go-mobi"
 	mupdf "thumbnailer/go-mupdf"
 	"thumbnailer/vips"
@@ -43,6 +47,12 @@ const (
 
 	// resize trigger
 	resizeMinMpx = 14.7
+
+	// raw: min. long side of an embedded preview to be shown in the lightbox, else the sensor data is decoded (half size);
+	// low in favor of speed (older cameras embed previews of about 640 px)
+	rawViewMinPx = 512
+	// raw: min. long side of the half size decode (lightbox), else (small sensors) full size
+	rawHalfMinPx = 1000
 
 	// mupdf: max. concurrently open documents (each MuPDF context caches up to 256 MB), refer to openDoc()
 	fzMaxDocs = 4
@@ -88,12 +98,22 @@ var (
 		"bmp" : "img",
 		"gif" : "img",
 		"heic": "img",
+		"heif": "img",
+		"hif" : "img",
+		"ico" : "img",
+		"j2k" : "img",
+		"jfif": "img",
 		"jp2" : "img",
+		"jpe" : "img",
 		"jpg" : "img",
 		"jpeg": "img",
 		"jxl" : "img",
 		"png" : "img",
+		"psd" : "img",
 		"svg" : "img",
+		"svgz": "img",
+		"tga" : "img",
+		"tif" : "img",
 		"tiff": "img",
 		"webp": "img",
 
@@ -753,6 +773,69 @@ func getMobiCoverImage(fp string) ([]byte, error) {
 	return buf, nil
 }
 
+// getRawImage returns a camera raw file as jpeg (upright), scaled to the thumbnail width,
+// or for the lightbox fit within the resize preset (a cap only): its embedded preview if large enough,
+// else the sensor data decoded by LibRaw, at half size unless that falls short of the min. size;
+// on error the caller falls back to libvips (dcrawload: slow, dark)
+var errRawPreview = errors.New("raw: embedded preview too small")
+
+func getRawImage(fp string, id int, thumbnail bool) ([]byte, error) {
+	minPx, halfMinPx := rawViewMinPx, rawHalfMinPx
+	if thumbnail {
+		minPx, halfMinPx = int(cfg.width), int(cfg.width)
+	}
+
+	p, err := libraw.GetPreview(fp)
+	if err == nil && max(p.Width, p.Height) < min(minPx, max(p.RawWidth, p.RawHeight)) {
+		err = errRawPreview
+	}
+	if err != nil { // sensor data
+		half := p == nil || max(p.RawWidth, p.RawHeight) / 2 >= halfMinPx // size unknown without a preview
+		if p, err = libraw.Decode(fp, half); err != nil {
+			return nil, err
+		}
+	}
+	if thumbnail { fileInfos[id].mpx = float64(p.RawWidth * p.RawHeight) / 1000000.0 }
+
+	var img *vips.Image
+	if p.JPEG {
+		img, err = vips.NewImageFromBuffer(p.Data, nil)
+	} else {
+		img, err = vips.NewImageFromMemory(p.Data, p.Width, p.Height, p.Bands)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer img.Close()
+
+	// upright: an orientation tag of the jpeg itself takes precedence over the camera's
+	rotated := true
+	if o, _ := img.GetInt("orientation"); o > 1 {
+		err = img.Autorot(nil)
+	} else if a, ok := map[int]vips.Angle{3: vips.AngleD180, 5: vips.AngleD270, 6: vips.AngleD90}[p.Flip]; ok {
+		err = img.Rot(a)
+	} else {
+		rotated = false
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case thumbnail:
+		err = img.ThumbnailImage(int(cfg.width), &vips.ThumbnailImageOptions{ Height: 5000, NoRotate: true })
+	case cfg.resize.enabled && max(img.Width(), img.Height()) > cfg.resize.width:
+		err = img.ThumbnailImage(cfg.resize.width, &vips.ThumbnailImageOptions{ Height: cfg.resize.width, NoRotate: true })
+	case p.JPEG && !rotated:
+		return p.Data, nil // as is
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return img.JpegsaveBuffer(vipsJpegO)
+}
+
 func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, string, error) {
 	// peek
 	_img, err := vips.NewImageFromFile(fp, nil)
@@ -764,17 +847,34 @@ func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, st
 	h := _img.Height()
 	f := _img.Format()
 
+	// raw (dcrawload): the camera orientation is only tagged, neither applied on load nor by thumbnail
+	orient := 0
+	if fileInfos[id].cType == "raw" {
+		orient, _ = _img.GetInt("orientation")
+	}
+
 	if thumbnail { fileInfos[id].mpx = float64(w * h) / 1000000.0 }
 	_img.Close()
 
 	if f == "svg" {
 		buf, _ := os.ReadFile(fp)
+		if bytes.HasPrefix(buf, []byte{0x1f, 0x8b}) { // svgz: served decompressed
+			zr, err := gzip.NewReader(bytes.NewReader(buf))
+			if err != nil {
+				return nil, "", err
+			}
+			if buf, err = io.ReadAll(zr); err != nil {
+				return nil, "", err
+			}
+		}
 		return buf, "image/svg+xml", nil
 	}
 
 	fi, _ := os.Stat(fp)
 	if fi.Size() < thumbMinSize {
-		isComplex := (f == "jxl" || f == "jp2k" || f == "tiff" || f == "heif")
+		// magick: not displayed by browsers (psd, tga), except bmp
+		isComplex := (f == "jxl" || f == "jp2k" || f == "tiff" || f == "heif" ||
+			(f == "magick" && strings.ToLower(filepath.Ext(fp)) != ".bmp"))
 		if !isComplex {
 			buf, err := os.ReadFile(fp)
 			return buf, "", err
@@ -797,6 +897,12 @@ func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, st
 
 	if w > 0 {
 		loadopts := &vips.ThumbnailOptions{ Height: 5000 }
+		if orient > 1 {
+			loadopts.NoRotate = true
+			if orient >= 5 && thumbnail { // axes swapped by the rotation below: fit the height
+				w, loadopts.Height = 5000, w
+			}
+		}
 		img, err = vips.NewThumbnail(fp, w, loadopts)
 	} else {
 		// sequential | https://www.libvips.org/API/8.17/enum.Access.html
@@ -808,6 +914,12 @@ func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, st
 		return nil, "", err
 	}
 	defer img.Close()
+
+	if orient > 1 {
+		if err = img.Autorot(nil); err != nil {
+			return nil, "", err
+		}
+	}
 
 	thumbnailBuf, err := img.JpegsaveBuffer(vipsJpegO)
 	if err != nil {
@@ -859,6 +971,12 @@ func generateThumbnail(id int) ([]byte, string, error) {
 
 	var thumbnailBuf []byte
 	var ct string = "image/jpeg"
+
+	if fileInfos[id].cType == "raw" {
+		if buf, err := getRawImage(fp, id, true); err == nil {
+			return buf, ct, nil
+		}
+	}
 
 	switch ext {
 	case ".epub":
@@ -1067,6 +1185,12 @@ _init:
 		}
 
 	default: // image
+		if fileInfos[id].cType == "raw" {
+			if imgBuf, err = getRawImage(fp, id, false); err == nil {
+				break
+			}
+			imgBuf, retry = nil, true // sensor data
+		}
 		if cfg.resize.enabled || retry {
 			if fileInfos[id].mpx > resizeMinMpx {
 				imgBuf, _, err = getVipsFromFile(fp, id, false, true)
@@ -1095,9 +1219,9 @@ _switch:
 		w.Header().Set("Content-Type", "image/webp")
 	case ".avif":
 		w.Header().Set("Content-Type", "image/avif")
-	case ".svg":
+	case ".svg", ".svgz":
 		w.Header().Set("Content-Type", "image/svg+xml")
-	case ".tiff":
+	case ".tif", ".tiff":
 		w.Header().Set("Content-Type", "image/tiff")
 	default:
 		w.Header().Set("Content-Type", "image/jpeg")
@@ -1198,6 +1322,7 @@ func main() {
 		fmt.Printf("thumbnailer: %v\n", version)
 		fmt.Println("libvips:", vips.Version)
 		fmt.Println("libmobi:", mobi.Version())
+		fmt.Println("LibRaw:", libraw.Version())
 		fmt.Println("MuPDF:", mupdf.Version())
 		fmt.Println("DjVuLibre:", djvu.Version())
 		os.Exit(0)

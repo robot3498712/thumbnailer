@@ -1,5 +1,5 @@
 #!/bin/sh
-# AppImage entry point: ImageMagick (BMP via libvips magickload) looks for its coders and configuration
+# AppImage entry point: ImageMagick (BMP, PSD, TGA, ICO via libvips magickload) looks for its coders and configuration
 # at compiled-in system paths otherwise.
 
 HERE="$(dirname "$(readlink -f "$0")")"
