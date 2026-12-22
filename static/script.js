@@ -12,8 +12,11 @@ document.addEventListener("DOMContentLoaded", ev => {
 		else document.body.classList.remove("light");
 	}
 
-	const dWidth = document.body.dataset.width;
-	const dFit = document.body.dataset.fit == "true";
+	// settings in effect (refer to settings.go), changed via the settings panel
+	const settings = new URLSearchParams(document.body.dataset.set);
+	let dWidth = parseInt(settings.get("w"), 10);
+	let dFit = settings.get("fit") == "true";
+	const gen = document.body.dataset.gen; // index the ids belong to
 	const page = parseInt(document.body.dataset.page, 10);
 	const maxHeight = window.innerHeight * 0.85;
 
@@ -74,36 +77,52 @@ document.addEventListener("DOMContentLoaded", ev => {
 		lightboxImage.style.transform = tfStr;
 	};
 
+	// a failed request may be due to a new index (server restarted, folder rescanned) or an expired login
+	let stateCheck = null;
+	const checkState = () => stateCheck ??= fetch(`/state?g=${gen}`)
+		.then(r => { if (r.status == 410 || r.status == 401) location.reload(); })
+		.catch(() => {})
+		.finally(() => { stateCheck = null; });
+
+	// vertical crop with fadeout; reads all heights before writing (a single layout)
+	document.body.style.setProperty("--crop-h", `${maxHeight}px`);
+	const fitTiles = imgs => {
+		// img.naturalHeight may be incorrect for some payloads (like avif source)
+		const crop = imgs.map(img => dFit && img.getBoundingClientRect().height > maxHeight);
+		imgs.forEach((img, i) => img.parentNode.classList.toggle("crop", crop[i]));
+	};
+
 	// lazy-loading
 	const loadImage = (entry, observer) => {
 		const img = entry.target;
 		const container = img.parentNode;
-		img.src = `/thumbnail/${img.dataset.id}`;
+		const width = dWidth;
+		const url = `/thumbnail/${gen}/${img.dataset.id}?w=${width}`;
+		observer.unobserve(img);
+		img.loadWidth = width;
+
+		if (img.classList.contains("loaded")) { // larger one: replaces the current one once available
+			const next = new Image();
+			next.onload = () => { if (img.loadWidth == width) img.src = url; };
+			next.src = url;
+			return;
+		}
+		img.src = url;
 
 		img.onload = () => {
-			if (img.naturalWidth * 3 < dWidth) { // pixelartify vsmall images
-				img.style.imageRendering = 'crisp-edges';
-			}
+			// pixelartify vsmall images
+			img.style.imageRendering = img.naturalWidth * 3 < dWidth ? 'crisp-edges' : '';
 			img.style.opacity = 1;
 			img.classList.add("loaded");
 			container.style.minHeight = '0px';
-
-			// implements vertical crop with fadeout
-			// img.naturalHeight may be incorrect for some payloads (like avif source)
-			if (dFit && img.getBoundingClientRect().height > maxHeight) {
-				Object.assign(container.style, {
-					height: `${maxHeight}px`,
-					overflow: 'hidden',
-					position: 'relative',
-					WebkitMaskImage: 'linear-gradient(to bottom, black 50%, transparent 100%)',
-					maskImage: 'linear-gradient(to bottom, black 50%, transparent 100%)'
-				});
-			}
+			fitTiles([img]);
 		}
 
 		// no thumbnail (such as an unsupported variant): placeholder with the file name instead of the loading tile;
 		// the name is drawn via css (attr), so find in page only matches the hidden span.name as for every tile
 		img.onerror = () => {
+			checkState();
+			if (img.hidden) return;
 			const label = document.createElement("div");
 			label.className = "failed";
 			label.dataset.name = img.title;
@@ -111,7 +130,6 @@ document.addEventListener("DOMContentLoaded", ev => {
 			container.style.minHeight = '0px';
 			container.insertBefore(label, img);
 		}
-		observer.unobserve(entry.target);
 	};
 
 	const observer = new IntersectionObserver((entries, observer) => {
@@ -137,7 +155,7 @@ document.addEventListener("DOMContentLoaded", ev => {
 			transform(true, img.dataset.id);
 
 			void lightboxImage.offsetWidth; // force re-flow
-			lightboxImage.src = `/image/${img.dataset.id}${(img.dataset.ct == "raw" ? "?retry=1" : "")}`;
+			lightboxImage.src = `/image/${gen}/${img.dataset.id}?preset=${settings.get("preset")}${(img.dataset.ct == "raw" ? "&retry=1" : "")}`;
 
 			requestAnimationFrame(() => {
 				lightboxImage.style.transition = "";
@@ -172,7 +190,7 @@ document.addEventListener("DOMContentLoaded", ev => {
 	document.addEventListener("keydown", ev => {
 		const rel = { ArrowRight: "next", ArrowLeft: "previous" }[ev.key];
 		if (!rel || ev.defaultPrevented || ev.ctrlKey || ev.altKey || ev.metaKey) return;
-		if (lightbox.style.display === "flex" || ev.target.closest?.("input, textarea")) return;
+		if (lightbox.style.display === "flex" || ev.target.closest?.("input, textarea, select")) return;
 		if (document.getElementById("menuPanel").classList.contains("open")) return;
 
 		const link = document.querySelector(`nav.pager a[title="${rel}"]`);
@@ -189,9 +207,10 @@ document.addEventListener("DOMContentLoaded", ev => {
 	lightboxImage.onerror = () => {
 		// implements a one-time retry, forcing server-side decode
 		if (lightboxImage.src.includes("retry=1")) {
+			checkState();
 			return;
 		}
-		lightboxImage.src = `/image/${lightboxImage.dataset.id}?retry=1`;
+		lightboxImage.src = `/image/${gen}/${lightboxImage.dataset.id}?preset=${settings.get("preset")}&retry=1`;
 	};
 
 	// closes the lightbox; focus moves to the tile of the image shown last (keyboard navigation continues there)
@@ -231,9 +250,12 @@ document.addEventListener("DOMContentLoaded", ev => {
 		fetch("/context/", {
 			method: "POST",
 			headers: {"Content-Type": "application/json"},
-			body: JSON.stringify({id: parseInt(img.dataset.id, 10)})
+			body: JSON.stringify({gen, id: parseInt(img.dataset.id, 10)})
 		})
-		.then(response => response.json())
+		.then(response => {
+			if (!response.ok) { checkState(); throw new Error(response.statusText); }
+			return response.json();
+		})
 		.catch(error => {
 			console.error("Context open -> Error:", error);
 		});
@@ -452,6 +474,14 @@ document.addEventListener("DOMContentLoaded", ev => {
 		}
 	}
 
+	// arrived via the settings panel: keep the place (item or folder id)
+	const at = params.get("at");
+	if (at) {
+		history.replaceState(null, "", `?page=${page}`);
+		const el = document.querySelector(`ul.flex li img[data-id='${CSS.escape(at)}']`)?.parentNode || document.getElementById(at);
+		if (el) el.scrollIntoView({ block: "start" });
+	}
+
 	document.getElementById("btn-mode").addEventListener("click", e => {
 		let result = document.body.classList.toggle("light");
 		localStorage.scheme = result ? "light" : "dark";
@@ -486,6 +516,187 @@ document.addEventListener("DOMContentLoaded", ev => {
 		document.body.classList.add("names-legacy");
 	}
 
+	// settings panel: changes apply to this device (cookie), refer to settings.go
+	const setBtn = document.getElementById("setBtn");
+	const setPanel = document.getElementById("setPanel");
+	const setStatus = document.getElementById("setStatus");
+	const field = setPanel.elements;
+	const cookieName = document.body.dataset.cookie;
+
+	const showSettings = open => {
+		setPanel.hidden = !open;
+		setBtn.textContent = open ? "✖" : "⚙\uFE0E";
+		setBtn.setAttribute("aria-expanded", open);
+		setStatus.value = "";
+	};
+
+	const own = () => new URLSearchParams(document.cookie.split("; ").find(c => c.startsWith(cookieName + "="))?.slice(cookieName.length + 1));
+	const saveOwn = q => {
+		document.cookie = `${cookieName}=${q}; path=/; samesite=lax; max-age=${q.size ? 34560000 : 0}`;
+	};
+	const change = values => {
+		const q = own();
+		for (const [k, v] of Object.entries(values)) {
+			settings.set(k, v);
+			q.set(k, v);
+		}
+		saveOwn(q);
+	};
+
+	// reloads with the panel open; at: item or folder to return to, else the first page
+	const reload = at => {
+		sessionStorage.setItem("settings", "open");
+		location.replace(at ? `?at=${at}` : "?page=1");
+	};
+	const firstVisible = () => [...images].find(img => img.parentNode.getBoundingClientRect().bottom > 0);
+	const currentItem = () => window.scrollY > 0 || page > 1 ? firstVisible()?.dataset.id : null;
+	const currentFolder = () => {
+		if (window.scrollY == 0 && page == 1) return null;
+		const dirs = [...document.querySelectorAll(".dir-container")];
+		return (dirs.findLast(d => d.getBoundingClientRect().top <= 60) || dirs[0])?.dataset.dir;
+	};
+
+	field.w.max = Math.max(field.w.max, dWidth);
+	field.w.value = dWidth;
+	const paintRange = () => field.w.style.setProperty("--pos", `${100 * (field.w.value - field.w.min) / (field.w.max - field.w.min)}%`);
+	paintRange();
+	document.getElementById("setWidth").value = dWidth;
+	for (const name of ["sort", "preset", "ps"]) field[name].value = settings.get(name);
+	for (const name of ["fit", "f", "lsd", "cd"]) field[name].checked = settings.get(name) == "true";
+	field.lsd.disabled = field.f.checked;
+	document.getElementById("setShuffle").hidden = field.sort.value != "sh";
+
+	// width: scales the grid at once, thumbnails that became too small are requested on release
+	let dragItem = null;
+	field.w.addEventListener("input", () => {
+		if (!dragItem) {
+			dragItem = window.scrollY > 0 && firstVisible()?.parentNode || document.body;
+			document.documentElement.style.overflowAnchor = "none";
+		}
+		const top = dragItem.getBoundingClientRect().top;
+		document.documentElement.style.setProperty("--tile-w", `${field.w.value}px`);
+		document.getElementById("setWidth").value = field.w.value;
+		paintRange();
+		if (dragItem !== document.body) window.scrollBy({ top: dragItem.getBoundingClientRect().top - top, behavior: "instant" });
+	});
+
+	const applyTiles = () => {
+		const loaded = [...images].filter(img => img.classList.contains("loaded"));
+		fitTiles(loaded);
+		loaded.forEach(img => { if (img.loadWidth < dWidth) observer.observe(img); });
+	};
+
+	setPanel.addEventListener("change", ev => {
+		const el = ev.target;
+		setStatus.value = "";
+		switch (el.name) {
+			case "w":
+				dWidth = parseInt(el.value, 10);
+				change({ w: el.value });
+				applyTiles();
+				dragItem = null;
+				document.documentElement.style.overflowAnchor = "";
+				break;
+			case "fit":
+				dFit = el.checked;
+				change({ fit: el.checked });
+				applyTiles();
+				break;
+			case "preset":
+				change({ preset: el.value });
+				break;
+			case "sort": {
+				// folders keep their place, their files don't
+				const at = settings.get("f") == "true" ? null : currentFolder();
+				change({ sort: el.value, seed: newSeed() });
+				reload(at);
+				break;
+			}
+			case "ps":
+				if (!el.checkValidity() && !el.validity.stepMismatch || el.value === "") {
+					el.value = settings.get("ps");
+					break;
+				}
+				// fallthrough
+			default: {
+				const at = currentItem();
+				change({ [el.name]: el.type == "checkbox" ? el.checked : parseInt(el.value, 10) });
+				reload(at);
+			}
+		}
+	});
+	setPanel.addEventListener("submit", ev => ev.preventDefault());
+
+	const newSeed = () => 1 + Math.floor(Math.random() * 0xffffffff);
+	document.getElementById("setShuffle").addEventListener("click", () => {
+		const at = settings.get("f") == "true" ? null : currentFolder();
+		change({ seed: newSeed() });
+		reload(at);
+	});
+
+	document.getElementById("setReset").addEventListener("click", () => {
+		const at = currentItem();
+		saveOwn(new URLSearchParams());
+		reload(at);
+	});
+
+	const post = async (url, body, busy) => {
+		setStatus.value = busy;
+		try {
+			const res = await fetch(url, { method: "POST", body });
+			if (res.ok) return true;
+			if (res.status == 401) location.reload();
+			setStatus.value = await res.text();
+		} catch {
+			setStatus.value = "Server not reachable";
+		}
+		return false;
+	};
+
+	document.getElementById("setSave").addEventListener("click", async () => {
+		if (!await post("/settings", settings, "Saving...")) return;
+		// follows the defaults from now on, except for the shuffle order
+		const q = new URLSearchParams();
+		if (settings.get("sort") == "sh" && own().has("seed")) q.set("seed", own().get("seed"));
+		saveOwn(q);
+		setStatus.value = setFolder.hidden ? "Settings saved" : "Settings saved (default folder unchanged)";
+	});
+
+	// saved at once, and only the folder
+	const setFolder = document.getElementById("setFolder");
+	setFolder.addEventListener("click", async () => {
+		if (!await post("/settings", new URLSearchParams({ folder: true }), "Saving...")) return;
+		setFolder.hidden = true;
+		setStatus.value = `Default folder saved: ${setFolder.title}`;
+	});
+
+	document.getElementById("setRescan").addEventListener("click", async () => {
+		if (!await post("/rescan", null, "Indexing...")) return;
+		sessionStorage.setItem("settings", "open");
+		location.replace(`?page=${page}`);
+	});
+
+	setBtn.addEventListener("click", () => showSettings(setPanel.hidden));
+	document.addEventListener("pointerdown", ev => {
+		if (!setPanel.hidden && !ev.target.closest("#setPanel, #setBtn")) showSettings(false);
+	});
+	document.addEventListener("keydown", ev => {
+		if (ev.defaultPrevented || ev.ctrlKey || ev.altKey || ev.metaKey || lightbox.style.display === "flex") return;
+		if (ev.key === "Escape" && !setPanel.hidden) {
+			ev.preventDefault();
+			showSettings(false);
+			setBtn.focus();
+		} else if (ev.key === "s" && !ev.target.closest?.("input:not([type=checkbox], [type=range], [type=radio]), textarea, select")) {
+			ev.preventDefault();
+			showSettings(setPanel.hidden);
+			if (!setPanel.hidden) field.w.focus();
+		}
+	});
+	if (sessionStorage.getItem("settings")) {
+		sessionStorage.removeItem("settings");
+		showSettings(true);
+	}
+
 	// menu (folder navigation)
 	const menuBtn = document.getElementById("menuBtn");
 	const menuPanel = document.getElementById("menuPanel");
@@ -502,12 +713,14 @@ document.addEventListener("DOMContentLoaded", ev => {
 		let activeEntry = null;
 
 		const build = async () => {
-			const dirs = await (await fetch("/dirs")).json();
-			const root = dirs.length ? dirs[0].path : "";
+			const res = await fetch(`/dirs?g=${gen}`);
+			if (!res.ok) { building = null; checkState(); return; }
+			const dirs = await res.json();
+			const root = document.body.dataset.root;
 
 			entries = dirs.map((dir, i) => {
 				const full = dir.path;
-				const rel = i == 0 || !full.startsWith(root) ? "" : full.slice(root.length).replace(/^[\\/]+/, "");
+				const rel = !full.startsWith(root) ? "" : full.slice(root.length).replace(/^[\\/]+/, "");
 				const leaf = (rel || full).split(/[\\/]/).filter(Boolean).pop() || full;
 				const parent = rel ? rel.slice(0, rel.length - leaf.length) : "";
 				const count = dir.count;
@@ -569,7 +782,8 @@ document.addEventListener("DOMContentLoaded", ev => {
 
 		const openMenu = async () => {
 			if (!entries) await (building ??= build());
-			if (!entries.length || isOpen()) return;
+			if (!entries?.length || isOpen()) return;
+			showSettings(false);
 			const cur = currentEntry();
 			entries.forEach(e => e.item.classList.toggle("current", e === cur));
 			menuFilter.value = "";

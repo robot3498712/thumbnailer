@@ -1,6 +1,6 @@
 # thumbnailer cli
 
-## [0.3.2] (2026-12-05)
+## [0.4.0] (2026-12-22)
 
 Localhosted web app for displaying thumbnails in a grid layout. 
 
@@ -35,7 +35,7 @@ Refer to https://github.com/libvips/libvips/blob/master/libvips/foreign/magicklo
 ### Manual
 
 ```
-./thumbnailer [<flags>] <root path containing media>
+./thumbnailer [<flags>] [<root path containing media>]
 	-h for help
 ```
 
@@ -68,6 +68,8 @@ mouseLeft	open image in new tab
 ```
 mouseRight	open file in native app
 
+s		settings
+
 m		folder menu (type to filter, up/down, enter to jump, esc to close)
 
 <- / ->		previous / next page
@@ -91,6 +93,80 @@ There is a performance trade-off, albeit for non-local client (mobile device) a 
 ```
 
 
+#### Settings
+
+The gear button (or s) opens the settings: thumbnail width, sorting, lightbox size (preset), items per page, cropping, folders. No restart needed.
+
+* Changes apply to this device (browser) only, and are remembered there
+* Save settings as default: for the next start (configuration file), and all devices without own settings
+* Make this the default folder: opened if none is given (shown unless it already is)
+* Reset: back to the defaults
+* Rescan: look for new, changed or removed files
+* "Ignore subfolders" is a view setting, not an access restriction: with `-cd`, a device may still turn it off
+* Path, network and password options are only available on the command line and in the configuration file
+* Thumbnails are cached by the browser for up to a day
+
+
+#### Configuration file
+
+Optional defaults for any of the flags (-h), which take precedence when given on the command line.
+
+* Windows: `%AppData%\thumbnailer\config`
+* Linux: `~/.config/thumbnailer/config`
+* or any other file: `-c <file>`
+
+The easiest way to set them is adding `-save` to a command:
+
+```
+./thumbnailer -w 150 -o <path> -save
+	saves these flags and the path as defaults, and starts as usual
+
+./thumbnailer
+	starts with the saved defaults
+
+./thumbnailer -w 250 -save
+	without a path: only saves, and exits. Other defaults are kept; a built-in default value (here: 250) removes it from the file
+```
+
+Or edit the file:
+
+```
+# name = value, names as the flags; path: folder to open if none is given
+path = /home/user/Pictures
+w = 300
+sd = true
+```
+
+#### Network access
+
+By default, the app is only reachable from the same machine (localhost). To open it from other devices, set the address(es) to listen on:
+
+```
+-i 192.168.1.10		a single address
+-i localhost,10.0.0.1	several, such as localhost and a VPN address
+-i ""			all
+```
+
+* An address that is unavailable at startup (such as a VPN that is down) is skipped, as long as another one works
+* Other devices may use the ip or a local name (without a dot, or ending in .local, .lan, .internal, .home.arpa); any other host name has to be added: `-hosts pics.example.com` (`*` for any)
+	* reverse proxy: pass on the original Host header
+
+#### Password
+
+Optional; a password or PIN, without a user name.
+
+```
+./thumbnailer -setpass
+	set, change or (if left empty) remove the password
+```
+
+* Once set, login is required on every start, unless disabled with `-auth=false`
+* A login is valid until the browser session ends or the app exits
+* The configuration file only contains a salted hash. A short PIN can still be guessed from it by someone with access to that file, a long password can't
+* Repeated wrong attempts are delayed
+* The connection is plain http: fine on the same machine or through a VPN, but on a shared network others may be able to read along, including the password. In this case use a VPN, or a reverse proxy with https
+
+
 ### Future plans, pending features & issues
 
 * refactor, especially conditional processing
@@ -105,8 +181,6 @@ There is a performance trade-off, albeit for non-local client (mobile device) a 
 
 * add more filetypes
 	* https://github.com/h2non/filetype.py
-
-* consider config defaults for ip:port and such
 
 * djvu: rare crash inside DjVuLibre (Windows; refcount on a freed object, likely a race between concurrent renders), not reproducible so far
 	* possible mitigation: one render at a time (djvuMaxDocs = 1)

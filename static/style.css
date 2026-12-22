@@ -3,6 +3,13 @@
 	--color: #ccc;
 	--bg-color: #252525;
 	--highlight-color: #555;
+	--ui-font: system-ui, "Segoe UI", Roboto, sans-serif; /* panels, buttons */
+	--accent: #6d9fd0;
+	--accent-text: #14202c;
+	--panel-color: #1f1f1f;
+	--card-color: #2c2c2c;
+	--card-hover: #363636;
+	--control-color: #5a5a5a; /* switches (off), slider */
 	--border-color: rgba(255, 255, 255, 0.06);
 	--border-hover-color: rgba(255, 255, 255, 0.16);
 	--tile-bg-color: #2a2a2a;
@@ -13,6 +20,12 @@
 	--color: #252525;
 	--bg-color: #ece7e0;
 	--highlight-color: #f2f4f5;
+	--accent: #3f719f;
+	--accent-text: #fff;
+	--panel-color: #ece7e0;
+	--card-color: #f8f5f1;
+	--card-hover: #fff;
+	--control-color: #c2bab0;
 	--border-color: rgba(0, 0, 0, 0.08);
 	--border-hover-color: rgba(0, 0, 0, 0.18);
 	--tile-bg-color: #f3efe9;
@@ -71,11 +84,11 @@ div.dir-container.cont span::after { /* folder continued from the previous page 
 	display: none;
 }
 
-/* Pager: floating, left of the menu button (refer to Menu) */
+/* Pager: floating, left of the menu and settings buttons (refer to Menu, Settings) */
 nav.pager {
 	position: fixed;
 	top: 10px;
-	right: 60px;
+	right: 100px;
 	z-index: 997;
 	display: flex;
 	align-items: center;
@@ -93,10 +106,11 @@ nav.pager {
 nav.pager:hover {
 	opacity: 1;
 }
-.menu-btn.hidden ~ nav.pager { /* no menu: takes its place */
-	right: 20px;
+#menuBtn.hidden ~ nav.pager { /* no menu: moves up */
+	right: 60px;
 }
-.menu-btn[aria-expanded="true"] ~ nav.pager { /* menu open: clear of the filter */
+#menuBtn[aria-expanded="true"] ~ nav.pager, #menuBtn[aria-expanded="true"] ~ #setBtn, /* menu open: clear of the filter */
+#setBtn[aria-expanded="true"] ~ nav.pager, #menuBtn:has(~ #setBtn[aria-expanded="true"]) {
 	display: none;
 }
 nav.pager a, nav.pager span {
@@ -137,6 +151,13 @@ nav.pager span.pos {
 .menu-btn:hover, .menu-btn[aria-expanded="true"] {
 	opacity: 1;
 }
+.menu-btn[aria-expanded="true"] {
+	background: none;
+	border-color: transparent;
+}
+.menu-btn[aria-expanded="true"]:hover {
+	background-color: var(--card-hover);
+}
 .menu-overlay {
 	display: none;
 	position: fixed;
@@ -144,39 +165,47 @@ nav.pager span.pos {
 	background: rgba(0, 0, 0, 0.5);
 	z-index: 998;
 }
-.menu-panel {
+.menu-panel, .set-panel {
 	display: none;
 	flex-direction: column;
 	position: fixed;
 	top: 0;
 	right: 0;
 	bottom: 0;
-	width: min(420px, 90vw);
 	z-index: 999;
-	font-size: 14px;
-	background-color: var(--bg-color);
-	border-left: 1px solid var(--highlight-color);
+	font: 14px/1.4 var(--ui-font);
+	color: var(--color);
+	background-color: var(--panel-color);
+	box-shadow: 0 0 24px rgba(0, 0, 0, 0.35);
+}
+.menu-panel {
+	width: min(420px, 90vw);
 }
 .menu-overlay.open {
 	display: block;
 }
-.menu-panel.open {
+.menu-panel.open, .set-panel:not([hidden]) {
 	display: flex;
 }
 .menu-panel input {
-	margin: 10px 60px 10px 10px;
-	padding: 5px 8px;
+	height: 34px;
+	margin: 8px 62px 8px 12px;
+	padding: 0 12px;
+	box-sizing: border-box;
 	font: inherit;
 	color: var(--color);
-	background-color: var(--bg-color);
-	border: 1px solid var(--highlight-color);
-	border-radius: 5px;
+	background-color: var(--card-color);
+	border: none;
+	border-radius: 8px;
 	outline: none;
+}
+.menu-panel input:focus {
+	box-shadow: 0 0 0 2px var(--accent);
 }
 .menu-panel ul {
 	flex: 1;
 	margin: 0;
-	padding: 0 0 10px;
+	padding: 0 12px 12px;
 	list-style: none;
 	overflow-y: auto;
 	overscroll-behavior: contain;
@@ -185,21 +214,22 @@ nav.pager span.pos {
 	display: flex;
 	justify-content: space-between;
 	gap: 10px;
-	padding: 4px 10px;
-	border-left: 3px solid transparent;
+	padding: 6px 12px;
+	border-radius: 8px;
 	cursor: pointer;
 }
 .menu-panel li[hidden] {
 	display: none;
 }
 .menu-panel li:hover, .menu-panel li.active {
-	background-color: var(--highlight-color);
+	background-color: var(--card-hover);
 }
 .menu-panel li.current {
-	border-left-color: var(--color);
+	color: var(--accent);
+	font-weight: 600;
 }
 .menu-panel li.empty .dir-path, .dir-parent, .dir-count {
-	opacity: 0.5;
+	opacity: 0.55;
 }
 .dir-path {
 	min-width: 0;
@@ -210,6 +240,245 @@ nav.pager span.pos {
 }
 .dir-count {
 	flex-shrink: 0;
+	font-variant-numeric: tabular-nums;
+}
+
+/* thin scrollbars within the panels */
+.menu-panel ul, .set-body {
+	scrollbar-width: thin;
+	scrollbar-color: var(--control-color) transparent;
+}
+
+/* Settings: as the menu, but without the overlay (changes show in the grid) */
+#setBtn {
+	right: 60px;
+}
+#menuBtn.hidden ~ #setBtn, #setBtn[aria-expanded="true"] {
+	right: 20px;
+}
+.set-panel {
+	width: min(330px, 88vw);
+	user-select: none;
+}
+.set-panel [hidden] {
+	display: none !important;
+}
+.set-title { /* level with the button, as the menu's filter */
+	margin: 8px 62px 0 24px;
+	font-size: 16px;
+	font-weight: 600;
+	line-height: 34px;
+}
+.set-body {
+	flex: 1;
+	padding: 0 12px 16px;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+.set-panel h2 {
+	margin: 12px 12px 5px;
+	font-size: 12px;
+	font-weight: 600;
+	opacity: 0.6;
+}
+.set-panel section {
+	border-radius: 10px;
+	background-color: var(--card-color);
+	overflow: hidden;
+}
+.set-panel section > * {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	min-height: 38px;
+	padding: 0 12px;
+}
+.set-panel section > label {
+	cursor: pointer;
+}
+.set-panel section > * + * {
+	border-top: 1px solid var(--border-color);
+}
+.set-panel section > label:hover {
+	background-color: var(--card-hover);
+}
+.set-panel label:has(:disabled) {
+	background: none;
+	cursor: default;
+	color: color-mix(in srgb, var(--color) 40%, transparent);
+}
+.set-panel .set-wide, .set-panel .set-row {
+	flex-wrap: wrap;
+	padding: 9px 12px 8px;
+}
+.set-panel .set-row {
+	padding-bottom: 12px;
+}
+.set-row .set-seg {
+	width: 100%;
+	margin-top: 8px;
+}
+.set-seg { /* choices side by side (radio buttons) */
+	display: flex;
+	padding: 3px;
+	box-sizing: border-box;
+	background-color: var(--panel-color);
+	border-radius: 8px;
+}
+.set-seg label {
+	flex: 1 1 auto;
+	padding: 0 9px;
+	font-size: 13px;
+	line-height: 26px;
+	text-align: center;
+	border-radius: 6px;
+	cursor: pointer;
+}
+.set-seg label:hover {
+	background-color: var(--card-hover);
+}
+.set-seg label:has(:checked) {
+	font-weight: 600;
+	color: var(--accent-text);
+	background-color: var(--accent);
+}
+.set-seg label:has(:focus-visible) {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+.set-seg input {
+	position: absolute;
+	opacity: 0;
+	pointer-events: none;
+}
+#setWidth {
+	font-variant-numeric: tabular-nums;
+	opacity: 0.7;
+}
+#setWidth::after {
+	content: " px";
+}
+.set-panel input[type="number"] {
+	appearance: textfield;
+	width: 80px;
+	height: 28px;
+	margin: 0;
+	padding: 0 10px;
+	box-sizing: border-box;
+	font: inherit;
+	color: inherit;
+	text-align: right;
+	background-color: var(--panel-color);
+	border: none;
+	border-radius: 6px;
+}
+.set-panel input[type="number"]::-webkit-inner-spin-button {
+	display: none;
+}
+.set-panel input[type="range"] {
+	appearance: none;
+	width: 100%;
+	height: 24px;
+	margin: 2px 0 0;
+	background: linear-gradient(to right, var(--accent) var(--pos), var(--control-color) var(--pos)) center / 100% 4px no-repeat;
+	border-radius: 2px;
+	cursor: pointer;
+}
+.set-panel input[type="range"]::-webkit-slider-thumb {
+	appearance: none;
+	width: 18px;
+	height: 18px;
+	background-color: #fff;
+	border: none;
+	border-radius: 50%;
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+.set-panel input[type="range"]::-moz-range-thumb {
+	width: 18px;
+	height: 18px;
+	background-color: #fff;
+	border: none;
+	border-radius: 50%;
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+.set-panel input[type="checkbox"] { /* switch */
+	appearance: none;
+	flex-shrink: 0;
+	width: 38px;
+	height: 22px;
+	margin: 0;
+	background: radial-gradient(circle closest-side, #fff 92%, transparent) 2px center / 18px 18px no-repeat var(--control-color);
+	border-radius: 11px;
+	transition: background-position 0.15s ease, background-color 0.15s ease;
+	cursor: inherit;
+}
+.set-panel input[type="checkbox"]:checked {
+	background-color: var(--accent);
+	background-position: 18px center;
+}
+.set-panel input[type="checkbox"]:disabled {
+	opacity: 0.4;
+}
+.set-actions {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 8px;
+	margin-top: 16px;
+}
+.set-actions button {
+	height: 36px;
+	padding: 0 12px;
+	font: inherit;
+	color: var(--color);
+	background-color: var(--card-color);
+	border: none;
+	border-radius: 8px;
+	cursor: pointer;
+}
+.set-actions button:hover {
+	background-color: var(--card-hover);
+}
+#setSave {
+	font-weight: 600;
+	color: var(--accent-text);
+	background-color: var(--accent);
+}
+#setSave:hover {
+	filter: brightness(1.1);
+}
+#setSave, #setFolder, #setStatus {
+	grid-column: 1 / -1;
+}
+#setShuffle {
+	padding: 0;
+	font: inherit;
+	font-size: 13px;
+	color: var(--accent);
+	background: none;
+	border: none;
+	cursor: pointer;
+}
+#setShuffle:hover {
+	text-decoration: underline;
+}
+#setStatus {
+	padding: 0 12px;
+	font-size: 13px;
+	text-align: center;
+	overflow-wrap: anywhere;
+	opacity: 0.75;
+}
+#setStatus:empty {
+	display: none;
+}
+.set-panel :is(button, input):focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+	.set-panel input[type="checkbox"] {
+		transition: none;
+	}
 }
 
 /* Grid Layout */
@@ -247,6 +516,11 @@ ul.flex li {
     align-items: flex-start;
     min-height: 500px; /* default height */
     cursor: pointer;
+}
+ul.flex li.crop { /* taller than the viewport */
+	height: var(--crop-h);
+	-webkit-mask-image: linear-gradient(to bottom, black 50%, transparent 100%);
+	mask-image: linear-gradient(to bottom, black 50%, transparent 100%);
 }
 ul.flex li:hover {
 	border-color: var(--border-hover-color);
@@ -359,4 +633,31 @@ ul.flex li div.failed::after {
 }
 #btn-top:hover, #btn-mode:hover {
 	opacity: 1;
+}
+
+/* Login (refer to loginPage() in auth.go) */
+form.login {
+	width: 240px;
+	max-width: 80vw;
+	margin: 30vh auto 0;
+	text-align: center;
+}
+form.login input, form.login button {
+	width: 100%;
+	margin-bottom: 10px;
+	padding: 8px 10px;
+	box-sizing: border-box;
+	font: inherit;
+	font-size: 16px; /* ios zooms in on smaller inputs */
+	color: var(--color);
+	background-color: var(--tile-bg-color);
+	border: 1px solid var(--highlight-color);
+	border-radius: 5px;
+}
+form.login button {
+	cursor: pointer;
+}
+form.login input:focus, form.login button:hover, form.login button:focus {
+	outline: none;
+	border-color: var(--color);
 }

@@ -5,7 +5,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
-	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -14,7 +13,6 @@ import (
 	"html"
 	"io"
 	"io/ioutil"
-	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -89,9 +87,6 @@ var (
 	cfg Config
 	fzSem = make(chan struct{}, fzMaxDocs)
 	djvuSem = make(chan struct{}, djvuMaxDocs)
-	fileInfos []FileInfo
-	pages     []Page
-	dirInfos  = []DirInfo{}
 
 	fileFormats = map[string]string{
 		"avif": "img",
@@ -178,18 +173,24 @@ type Preset struct {
 }
 
 type Config struct {
+	auth    bool
 	cd		bool
 	fit		bool
+	file    string
 	flat    bool
+	hosts   string
 	ip      string
 	lsd     bool
 	open	bool
+	pass    *PassHash // config file only
+	path    string
 	port    uint
 	ps      uint
 	pstr    string
-	resize  Preset
 	sa      bool
+	save    bool
 	sd      bool
+	setpass bool
 	sh      bool
 	verbose bool
 	version bool
@@ -197,12 +198,19 @@ type Config struct {
 }
 
 type ContextData struct {
-	Id int `json:"id"`
+	Gen string `json:"gen"`
+	Id  int    `json:"id"`
+}
+
+// ImgReq is a requested image: the thumbnail width (thumbnails), the resize preset (lightbox)
+type ImgReq struct {
+	f      *FileInfo
+	width  int
+	resize Preset
 }
 
 type FileInfo struct {
 	isFile  bool
-	ID      int
 	cPage   int
 	modTime	int64
 	mpx     float64
@@ -211,15 +219,7 @@ type FileInfo struct {
 	Name    string
 }
 
-// a page renders fileInfos[start:end]
-type Page struct {
-	start    int
-	end      int
-	cont     int  // index of the folder continued from the previous page (heading repeated), -1 if none
-	contPrev bool // first thumbnail group continues from the previous page (lightbox navigation)
-}
-
-// folder index for the menu, refer to /dirs
+// folder index for the menu, refer to /dirs; the page depends on the view
 type DirInfo struct {
 	Id    int    `json:"id"`
 	Path  string `json:"path"`
@@ -267,10 +267,13 @@ func normExt(path string) string {
 type dirFile struct {
 	name  string
 	cType string
-	mod   int64 // mod time (unix), if requested
+	mod   int64 // mod time (unix), or modUnknown
 }
 
-// dirNode is a scanned folder: its media files and subfolders, each in display order
+// mod time not requested, and not available for free (refer to listDir, Index.loadDates)
+const modUnknown = -1
+
+// dirNode is a scanned folder: its media files and subfolders, each in name order
 type dirNode struct {
 	path  string
 	files []dirFile
@@ -280,55 +283,20 @@ type dirNode struct {
 // scan progress: folders read, media files found
 var scanned struct{ dirs, files atomic.Int64 }
 
-// sortByName sorts case-insensitively, lower-casing each name once
-func sortByName[T any](s []T, name func(T) string) {
-	type keyed struct {
-		key string
-		v   T
-	}
-	k := make([]keyed, len(s))
-	for i, v := range s {
-		k[i] = keyed{strings.ToLower(name(v)), v}
-	}
-	slices.SortFunc(k, func(a, b keyed) int { return strings.Compare(a.key, b.key) })
-	for i := range k {
-		s[i] = k[i].v
-	}
-}
-
-// sortByDate sorts by mod time if configured (-sd, -sa); stable, equal times keep their order (by name)
-func sortByDate[T any](s []T, mod func(T) int64) {
-	if cfg.sd || cfg.sa {
-		slices.SortStableFunc(s, func(a, b T) int {
-			if cfg.sd {
-				return cmp.Compare(mod(b), mod(a))
-			}
-			return cmp.Compare(mod(a), mod(b))
-		})
-	}
-}
-
 // scan lists the tree below n. Subfolders are scanned in parallel, bounded by sem (inline once all
 // workers are busy); the tree keeps the order. Unreadable subfolders (typically "Access denied.") are skipped.
-func (n *dirNode) scan(sem chan struct{}) error {
-	dirs, files, err := listDir(n.path, cfg.sa || cfg.sd)
+func (n *dirNode) scan(sem chan struct{}, recursive, mtime bool) error {
+	dirs, files, err := listDir(n.path, mtime)
 	if err != nil {
 		return err
 	}
 	scanned.dirs.Add(1)
 	scanned.files.Add(int64(len(files)))
 
-	if !cfg.flat {
-		if cfg.sh {
-			rand.Shuffle(len(files), func(i, j int) { files[i], files[j] = files[j], files[i] })
-		} else {
-			sortByName(files, func(f dirFile) string { return f.name })
-			sortByDate(files, func(f dirFile) int64 { return f.mod })
-		}
-	}
+	sortByName(files, func(f dirFile) string { return f.name })
 	n.files = files
 
-	if cfg.cd {
+	if !recursive {
 		return nil
 	}
 	sortByName(dirs, func(d string) string { return d })
@@ -338,93 +306,13 @@ func (n *dirNode) scan(sem chan struct{}) error {
 		n.dirs = append(n.dirs, sub)
 		select {
 		case sem <- struct{}{}:
-			wg.Go(func() { sub.scan(sem); <-sem })
+			wg.Go(func() { sub.scan(sem, recursive, mtime); <-sem })
 		default:
-			sub.scan(sem)
+			sub.scan(sem, recursive, mtime)
 		}
 	}
 	wg.Wait()
 	return nil
-}
-
-// flatten appends the tree to fileInfos (folders without media are skipped), returns the folder count
-func (n *dirNode) flatten() (dcnt uint) {
-	if len(n.files) > 0 {
-		dcnt++
-		fileInfos = append(fileInfos, FileInfo{ID: len(fileInfos), Path: n.path})
-		for _, f := range n.files {
-			fileInfos = append(fileInfos, FileInfo{ID: len(fileInfos), isFile: true, Path: filepath.Join(n.path, f.name), Name: f.name, cType: f.cType, modTime: f.mod})
-		}
-	}
-	for _, d := range n.dirs {
-		dcnt += d.flatten()
-	}
-	return dcnt
-}
-
-func walkDir(root string, d chan struct{}) (uint, error) {
-	defer close(d)
-
-	if inf, err := os.Stat(root); err != nil || !inf.IsDir() {
-		return 0, errors.New("invalid path (not a directory)")
-	}
-	tree := &dirNode{path: root}
-	if err := tree.scan(make(chan struct{}, runtime.NumCPU())); err != nil {
-		return 0, err
-	}
-	dcnt := tree.flatten()
-
-	if cfg.flat {
-		if cfg.sh {
-			rand.Shuffle(len(fileInfos), func(i, j int) { fileInfos[i], fileInfos[j] = fileInfos[j], fileInfos[i] })
-		} else {
-			sortByName(fileInfos, func(f FileInfo) string { return f.Path })
-			sortByDate(fileInfos, func(f FileInfo) int64 { return f.modTime })
-		}
-		for i := range fileInfos {
-			fileInfos[i].ID = i
-		}
-	}
-
-	return dcnt, nil
-}
-
-// splits fileInfos into pages of up to size files (0: single page); a folder starts a new page unless it fits
-// onto the current one, a folder larger than a page is split (its heading repeated on the following pages)
-func paginate(size int) {
-	cur := Page{cont: -1}
-	n, dir := 0, -1
-
-	brk := func(i int, cont int) {
-		cur.end = i
-		pages = append(pages, cur)
-		// without folder headings, consecutive thumbnail groups render as one
-		cur = Page{start: i, cont: cont, contPrev: cont >= 0 || cfg.flat || !cfg.lsd}
-		n = 0
-	}
-
-	for i, itm := range fileInfos {
-		if !itm.isFile {
-			if cfg.flat { continue }
-
-			g := 0
-			for j := i + 1; j < len(fileInfos) && fileInfos[j].isFile; j++ { g++ }
-			if size > 0 && n > 0 && n+g > size {
-				brk(i, -1)
-			}
-			dir = i
-			dirInfos = append(dirInfos, DirInfo{Id: itm.ID, Path: itm.Path, Count: g, Page: len(pages) + 1})
-			continue
-		}
-		if size > 0 && n == size {
-			c := -1
-			if !cfg.flat { c = dir }
-			brk(i, c)
-		}
-		n++
-	}
-	cur.end = len(fileInfos)
-	pages = append(pages, cur)
 }
 
 func getEpubCoverImage(fp string) ([]byte, error) {
@@ -571,7 +459,7 @@ func getEpubCoverImage(fp string) ([]byte, error) {
 	return imgBuf, nil
 }
 
-func getVipsPdfImage(pdfPath string, id int) ([]byte, error) {
+func getVipsPdfImage(pdfPath string, q ImgReq) ([]byte, error) {
 	var img *vips.Image
 
 	opts := vips.DefaultPdfloadOptions()
@@ -584,7 +472,7 @@ func getVipsPdfImage(pdfPath string, id int) ([]byte, error) {
 	defer img.Close()
 
 	loadopts := &vips.ThumbnailImageOptions{ Height: 5000, }
-	err = img.ThumbnailImage(int(cfg.width), loadopts)
+	err = img.ThumbnailImage(q.width, loadopts)
 	if err != nil {
 		return nil, err
 	}
@@ -657,7 +545,7 @@ func docPageToVips(doc *mupdf.Doc, p int, dpi float64, clip mupdf.Rect) (*vips.I
 	return vi, nil
 }
 
-func getMupdfDocImage(fp string, id int) ([]byte, error) {
+func getMupdfDocImage(fp string, q ImgReq) ([]byte, error) {
 	doc, release, err := openDoc(fp)
 	if err != nil {
 		return nil, err
@@ -685,7 +573,7 @@ func getMupdfDocImage(fp string, id int) ([]byte, error) {
 			p, pi, hasText = i, info, info.HasText
 		}
 	}
-	fileInfos[id].cPage = p
+	q.f.cPage = p
 
 	// image pages are clipped to the image; render at about twice the thumbnail width
 	// (in points; 72 dpi) leaving headroom for downscaling
@@ -693,9 +581,9 @@ func getMupdfDocImage(fp string, id int) ([]byte, error) {
 	dpi := fzThumbMaxDpi
 	if isImage {
 		clip = pi.Image
-		dpi = docImageDpi(pi, 2*float64(cfg.width))
+		dpi = docImageDpi(pi, 2*float64(q.width))
 	} else if pi.W > 0 {
-		dpi = min(max(2*float64(cfg.width)*72/pi.W, fzThumbMinDpi), fzThumbMaxDpi)
+		dpi = min(max(2*float64(q.width)*72/pi.W, fzThumbMinDpi), fzThumbMaxDpi)
 	}
 
 	vi, err := docPageToVips(doc, p, dpi, clip)
@@ -704,7 +592,7 @@ func getMupdfDocImage(fp string, id int) ([]byte, error) {
 	}
 	defer vi.Close()
 
-	if err := vi.ThumbnailImage(int(cfg.width), &vips.ThumbnailImageOptions{ Height: 5000, }); err != nil {
+	if err := vi.ThumbnailImage(q.width, &vips.ThumbnailImageOptions{ Height: 5000, }); err != nil {
 		return nil, err
 	}
 
@@ -726,16 +614,16 @@ func djvuBlank(buf []byte) bool {
 }
 
 // getDjvuImage renders the cover page fit within maxW x maxH pixels: the first page, unless blank
-// (then the second); the page is kept in fileInfos[id].cPage. As a thumbnail it is rendered at about
+// (then the second); the page is kept in q.f.cPage. As a thumbnail it is rendered at about
 // twice the thumbnail width, leaving headroom for downscaling
-func getDjvuImage(fp string, id int, maxW, maxH int, thumbnail bool) ([]byte, error) {
+func getDjvuImage(fp string, q ImgReq, maxW, maxH int, thumbnail bool) ([]byte, error) {
 	djvuSem <- struct{}{}
-	p := fileInfos[id].cPage
+	p := q.f.cPage
 	buf, w, h, err := djvu.Render(fp, p, maxW, maxH)
 	if err == nil && p == 0 && djvuBlank(buf) {
 		if b, bw, bh, err := djvu.Render(fp, 1, maxW, maxH); err == nil {
 			buf, w, h = b, bw, bh
-			fileInfos[id].cPage = 1
+			q.f.cPage = 1
 		}
 	}
 	<-djvuSem
@@ -750,7 +638,7 @@ func getDjvuImage(fp string, id int, maxW, maxH int, thumbnail bool) ([]byte, er
 	defer vi.Close()
 
 	if thumbnail {
-		if err := vi.ThumbnailImage(int(cfg.width), &vips.ThumbnailImageOptions{ Height: 5000, }); err != nil {
+		if err := vi.ThumbnailImage(q.width, &vips.ThumbnailImageOptions{ Height: 5000, }); err != nil {
 			return nil, err
 		}
 	}
@@ -779,10 +667,10 @@ func getMobiCoverImage(fp string) ([]byte, error) {
 // on error the caller falls back to libvips (dcrawload: slow, dark)
 var errRawPreview = errors.New("raw: embedded preview too small")
 
-func getRawImage(fp string, id int, thumbnail bool) ([]byte, error) {
+func getRawImage(fp string, q ImgReq, thumbnail bool) ([]byte, error) {
 	minPx, halfMinPx := rawViewMinPx, rawHalfMinPx
 	if thumbnail {
-		minPx, halfMinPx = int(cfg.width), int(cfg.width)
+		minPx, halfMinPx = q.width, q.width
 	}
 
 	p, err := libraw.GetPreview(fp)
@@ -795,7 +683,7 @@ func getRawImage(fp string, id int, thumbnail bool) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if thumbnail { fileInfos[id].mpx = float64(p.RawWidth * p.RawHeight) / 1000000.0 }
+	if thumbnail { q.f.mpx = float64(p.RawWidth * p.RawHeight) / 1000000.0 }
 
 	var img *vips.Image
 	if p.JPEG {
@@ -823,9 +711,9 @@ func getRawImage(fp string, id int, thumbnail bool) ([]byte, error) {
 
 	switch {
 	case thumbnail:
-		err = img.ThumbnailImage(int(cfg.width), &vips.ThumbnailImageOptions{ Height: 5000, NoRotate: true })
-	case cfg.resize.enabled && max(img.Width(), img.Height()) > cfg.resize.width:
-		err = img.ThumbnailImage(cfg.resize.width, &vips.ThumbnailImageOptions{ Height: cfg.resize.width, NoRotate: true })
+		err = img.ThumbnailImage(q.width, &vips.ThumbnailImageOptions{ Height: 5000, NoRotate: true })
+	case q.resize.enabled && max(img.Width(), img.Height()) > q.resize.width:
+		err = img.ThumbnailImage(q.resize.width, &vips.ThumbnailImageOptions{ Height: q.resize.width, NoRotate: true })
 	case p.JPEG && !rotated:
 		return p.Data, nil // as is
 	}
@@ -836,7 +724,7 @@ func getRawImage(fp string, id int, thumbnail bool) ([]byte, error) {
 	return img.JpegsaveBuffer(vipsJpegO)
 }
 
-func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, string, error) {
+func getVipsFromFile(fp string, q ImgReq, thumbnail bool, resize bool) ([]byte, string, error) {
 	// peek
 	_img, err := vips.NewImageFromFile(fp, nil)
 	if err != nil {
@@ -849,11 +737,11 @@ func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, st
 
 	// raw (dcrawload): the camera orientation is only tagged, neither applied on load nor by thumbnail
 	orient := 0
-	if fileInfos[id].cType == "raw" {
+	if q.f.cType == "raw" {
 		orient, _ = _img.GetInt("orientation")
 	}
 
-	if thumbnail { fileInfos[id].mpx = float64(w * h) / 1000000.0 }
+	if thumbnail { q.f.mpx = float64(w * h) / 1000000.0 }
 	_img.Close()
 
 	if f == "svg" {
@@ -882,12 +770,12 @@ func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, st
 	}
 
 	if thumbnail {
-		w = int(cfg.width)
+		w = q.width
 	} else if resize {
 		if (h > w) {
-			w = int(float64(cfg.resize.width) / float64(h) * float64(w))
+			w = int(float64(q.resize.width) / float64(h) * float64(w))
 		} else {
-			w = cfg.resize.width
+			w = q.resize.width
 		}
 	} else { // retry (without resize)
 		w = 0
@@ -929,7 +817,7 @@ func getVipsFromFile(fp string, id int, thumbnail bool, resize bool) ([]byte, st
 	return thumbnailBuf, "", nil
 }
 
-func getVipsFromBuffer(buf []byte, resize bool) ([]byte, error) {
+func getVipsFromBuffer(buf []byte, q ImgReq, resize bool) ([]byte, error) {
 
 	if len(buf) < thumbMinSize {
 		return buf, nil
@@ -937,7 +825,7 @@ func getVipsFromBuffer(buf []byte, resize bool) ([]byte, error) {
 
 	if resize {
 		loadopts := &vips.ThumbnailBufferOptions{ Height: 5000, }
-		img, err := vips.NewThumbnailBuffer(buf, int(cfg.width), loadopts)
+		img, err := vips.NewThumbnailBuffer(buf, q.width, loadopts)
 		if err != nil {
 			return nil, err
 		}
@@ -965,15 +853,15 @@ func getVipsFromBuffer(buf []byte, resize bool) ([]byte, error) {
 	return thumbnailBuf, nil
 }
 
-func generateThumbnail(id int) ([]byte, string, error) {
-	fp := fileInfos[id].Path
+func generateThumbnail(q ImgReq) ([]byte, string, error) {
+	fp := q.f.Path
 	ext := strings.ToLower(filepath.Ext(fp))
 
 	var thumbnailBuf []byte
 	var ct string = "image/jpeg"
 
-	if fileInfos[id].cType == "raw" {
-		if buf, err := getRawImage(fp, id, true); err == nil {
+	if q.f.cType == "raw" {
+		if buf, err := getRawImage(fp, q, true); err == nil {
 			return buf, ct, nil
 		}
 	}
@@ -982,13 +870,13 @@ func generateThumbnail(id int) ([]byte, string, error) {
 	case ".epub":
 		buf, err := getEpubCoverImage(fp)
 		if err != nil {
-			thumbnailBuf, err = getMupdfDocImage(fp, id)
+			thumbnailBuf, err = getMupdfDocImage(fp, q)
 			if err != nil {
 				return nil, ct, err
 			}
 			return thumbnailBuf, ct, nil
 		}
-		thumbnailBuf, err = getVipsFromBuffer(buf, true)
+		thumbnailBuf, err = getVipsFromBuffer(buf, q, true)
 		if err != nil {
 			return nil, ct, err
 		}
@@ -996,34 +884,34 @@ func generateThumbnail(id int) ([]byte, string, error) {
 	case ".mobi", ".azw3", ".azw", ".azw4", ".pdb", ".prc":
 		buf, err := getMobiCoverImage(fp)
 		if err != nil {
-			thumbnailBuf, err = getMupdfDocImage(fp, id)
+			thumbnailBuf, err = getMupdfDocImage(fp, q)
 			if err != nil {
 				return nil, ct, err
 			} 
 			return thumbnailBuf, ct, nil
 		}
-		thumbnailBuf, err = getVipsFromBuffer(buf, true)
+		thumbnailBuf, err = getVipsFromBuffer(buf, q, true)
 		if err != nil {
 			return nil, ct, err
 		}
 
 	case ".pdf":
 		var err error
-		thumbnailBuf, err = getVipsPdfImage(fp, id)
+		thumbnailBuf, err = getVipsPdfImage(fp, q)
 		if err != nil {
 			return nil, ct, err
 		}
 
 	case ".djvu", ".djv":
 		var err error
-		thumbnailBuf, err = getDjvuImage(fp, id, 2*int(cfg.width), 0, true)
+		thumbnailBuf, err = getDjvuImage(fp, q, 2*q.width, 0, true)
 		if err != nil {
 			return nil, ct, err
 		}
 
 	default:
 		var err error
-		thumbnailBuf, ct, err = getVipsFromFile(fp, id, true, false)
+		thumbnailBuf, ct, err = getVipsFromFile(fp, q, true, false)
 		if err != nil {
 			return nil, ct, err
 		}
@@ -1079,7 +967,10 @@ func contextHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = openWithDefaultApp(fileInfos[data.Id].Path)
+	f := fileOf(w, data.Gen, data.Id)
+	if f == nil { return }
+
+	err = openWithDefaultApp(f.Path)
 	if err != nil {
 		http.Error(w, "Error opening file: "+err.Error(), http.StatusBadRequest)
 		return
@@ -1091,8 +982,13 @@ func contextHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func imageHandler(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/image/"))
-	fp := fileInfos[id].Path
+	f := fileOfPath(w, r, "/image/")
+	if f == nil { return }
+	fp := f.Path
+
+	preset, ok := Presets[r.URL.Query().Get("preset")]
+	if !ok { preset = Presets[defaults.Load().preset] }
+	q := ImgReq{ f: f, resize: preset }
 
 	// the default mode is trusting the file extension and serving the image as is
 	// if the browser detects a load error then a single retry is attempted
@@ -1132,7 +1028,7 @@ _init:
 		var vi *vips.Image
 
 		opts := vips.DefaultPdfloadOptions()
-		opts.Page = fileInfos[id].cPage
+		opts.Page = q.f.cPage
 		opts.Dpi = 144
 
 		vi, err := vips.NewPdfload(fp, opts)
@@ -1149,7 +1045,7 @@ _init:
 		}
 
 	case ".djvu", ".djv":
-		imgBuf, err = getDjvuImage(fp, id, djvuViewW, djvuViewH, false)
+		imgBuf, err = getDjvuImage(fp, q, djvuViewW, djvuViewH, false)
 		if err != nil {
 			http.Error(w, "Unable to extract image: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -1164,7 +1060,7 @@ _init:
 		defer release()
 
 		// image pages are clipped to the image, rendered up to its native resolution
-		p := fileInfos[id].cPage
+		p := q.f.cPage
 		dpi, clip := fzViewDpi, mupdf.Rect{}
 		if pi, ok, err := docImagePage(doc, p); err == nil && ok {
 			clip = pi.Image
@@ -1185,17 +1081,17 @@ _init:
 		}
 
 	default: // image
-		if fileInfos[id].cType == "raw" {
-			if imgBuf, err = getRawImage(fp, id, false); err == nil {
+		if q.f.cType == "raw" {
+			if imgBuf, err = getRawImage(fp, q, false); err == nil {
 				break
 			}
 			imgBuf, retry = nil, true // sensor data
 		}
-		if cfg.resize.enabled || retry {
-			if fileInfos[id].mpx > resizeMinMpx {
-				imgBuf, _, err = getVipsFromFile(fp, id, false, true)
+		if q.resize.enabled || retry {
+			if q.f.mpx > resizeMinMpx {
+				imgBuf, _, err = getVipsFromFile(fp, q, false, true)
 			} else if retry {
-				imgBuf, _, err = getVipsFromFile(fp, id, false, false)
+				imgBuf, _, err = getVipsFromFile(fp, q, false, false)
 			} else {
 				goto _switch
 			}
@@ -1238,15 +1134,20 @@ _switch:
 }
 
 func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/thumbnail/"))
+	f := fileOfPath(w, r, "/thumbnail/")
+	if f == nil { return }
 
-	buf, ct, err := generateThumbnail(id)
+	width, ok := parseWidth(r.URL.Query().Get("w"))
+	if !ok { width = defaults.Load().width }
+
+	buf, ct, err := generateThumbnail(ImgReq{ f: f, width: int(width) })
 	if err != nil {
 		http.Error(w, "Unable to generate thumbnail: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=86400, immutable") // urls change with every scan (gen)
 	w.Write(buf)
 }
 
@@ -1280,35 +1181,67 @@ func spin(d <-chan struct{}) {
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Println("Not enough arguments. Provide a search path.")
-		os.Exit(1)
-	}
-
+	flag.BoolVar(&cfg.auth, "auth", true, "require login, if a password is set (-setpass)")
+	flag.StringVar(&cfg.file, "c", configPath(), "config file")
 	flag.BoolVar(&cfg.cd, "cd", false, "current directory only (no recursion)")
 	flag.BoolVar(&cfg.fit, "fit", true, "fit within viewport (vertical crop)")
 	flag.BoolVar(&cfg.flat, "f", false, "flatten directory tree")
-	flag.StringVar(&cfg.ip, "i", "localhost", "bind ip; empty string \"\" for all")
+	flag.StringVar(&cfg.hosts, "hosts", "", "additional host names to accept, comma separated; * for any")
+	flag.StringVar(&cfg.ip, "i", "localhost", "bind ip, or comma separated list; empty string \"\" for all")
 	flag.BoolVar(&cfg.lsd, "lsd", true, "list all directories (including empty)")
 	flag.BoolVar(&cfg.open, "o", false, "open webbrowser")
 	flag.UintVar(&cfg.port, "p", 8989, "bind port")
 	flag.UintVar(&cfg.ps, "ps", 1000, "items per page (0: single page)")
 	flag.StringVar(&cfg.pstr, "preset", "none", "resize preset: none, hd, 4k")
 	flag.BoolVar(&cfg.sa, "sa", false, "sort files by mod time asc")
+	flag.BoolVar(&cfg.save, "save", false, "save the given flags and path as defaults (config file); exits if no path is given")
 	flag.BoolVar(&cfg.sd, "sd", false, "sort files by mod time desc")
+	flag.BoolVar(&cfg.setpass, "setpass", false, "set or remove the login password (saved as hash in the config file) and exit")
 	flag.BoolVar(&cfg.sh, "sh", false, "shuffle files")
 	flag.BoolVar(&cfg.version, "v", false, "print version")
 	flag.BoolVar(&cfg.verbose, "vv", false, "debug print version")
 	flag.UintVar(&cfg.width, "w", 250, "thumbnail width in pixels")
 	flag.Parse()
+	// flags may follow the path
+	dir := ""
+	for flag.NArg() > 0 {
+		dir = flag.Arg(0)
+		flag.CommandLine.Parse(flag.Args()[1:])
+	}
 
-	p, ok := Presets[strings.ToLower(cfg.pstr)]
-	if !ok {
+	if cfg.setpass {
+		if err := setPassword(cfg.file); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	var given []string
+	if !cfg.version && !cfg.verbose {
+		explicit := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) {
+			explicit[f.Name] = true
+			given = append(given, f.Name)
+		})
+		if cfg.save { delete(explicit, "c") } // may not exist yet
+		if err := loadConfig(cfg.file, explicit); err != nil {
+			fmt.Println("config:", err)
+			os.Exit(1)
+		}
+		// asked for: don't run unprotected
+		if cfg.auth && explicit["auth"] && cfg.pass == nil {
+			fmt.Println("-auth: no password set, refer to -setpass")
+			os.Exit(1)
+		}
+	}
+
+	if _, ok := Presets[strings.ToLower(cfg.pstr)]; !ok {
 		fmt.Printf("unknown preset: %s\n", cfg.pstr)
 		flag.Usage()
 		os.Exit(2)
 	}
-	cfg.resize = p
+	defaults.Store(cfgSettings())
 
 	// vips init
 	vips.Startup(&vips.Config{})
@@ -1328,61 +1261,88 @@ func main() {
 		os.Exit(0)
 	}
 
-	if cfg.ip == "" { cfg.ip = "0.0.0.0" }
-	addr := fmt.Sprintf("%s:%d", cfg.ip, cfg.port)
-	// bind before indexing
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		fmt.Print(err)
+	if dir != "" {
+		p, err := filepath.Abs(dir)
+		if err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		dir = p
+	}
+	if cfg.save {
+		if err := saveDefaults(cfg.file, given, dir); err != nil {
+			fmt.Println("-save:", err)
+			os.Exit(1)
+		}
+		if dir == "" { os.Exit(0) }
+		cfg.path = dir
+	}
+	setDefPath(cfg.path)
+	if dir == "" { dir = cfg.path }
+	if dir == "" {
+		fmt.Println("Not enough arguments. Provide a search path.")
 		os.Exit(1)
 	}
 
-	if cfg.flat { cfg.lsd = false }
+	ips := splitList(cfg.ip)
+	if len(ips) == 0 { ips = []string{"0.0.0.0"} }
+	// bind before indexing; an address may be unavailable (such as a vpn that is down), one suffices
+	var lns []net.Listener
+	var urls []string
+	for _, ip := range ips {
+		addr := net.JoinHostPort(strings.Trim(ip, "[]"), strconv.Itoa(int(cfg.port)))
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			fmt.Println(err)
+			continue
+		}
+		lns = append(lns, ln)
+		urls = append(urls, "http://" + addr)
+	}
+	if len(lns) == 0 { os.Exit(1) }
 
 	// spin while indexing
 	   d := make(chan struct{})
-	 res := make(chan uint)
 	errc := make(chan error, 1)
-	var dcnt uint
 	start := time.Now()
 
 	go func() {
-		p, err := filepath.Abs(os.Args[len(os.Args)-1])
-		if err != nil {
-			errc <- err
-			return
-		}
-		dcnt, err := walkDir(p, d)
-		if err != nil {
-			errc <- err
-			return
-		}
-		res <- dcnt
+		defer close(d)
+		x, err := newIndex(dir, !cfg.cd, cfg.sa || cfg.sd)
+		if err == nil { curIndex.Store(x) }
+		errc <- err
 	}()
 
 	spin(d)
-	select {
-		case dcnt = <-res:
-			fmt.Printf("\r\033[KIndexed %s (%.1f s)\n", scanProgress(), time.Since(start).Seconds())
-		case err := <-errc:
-			fmt.Println(err)
-			os.Exit(1)
+	if err := <-errc; err != nil {
+		fmt.Println(err)
+		os.Exit(1)
 	}
-
-	cssHidden := ""
-	if !cfg.lsd || dcnt < 2 { cssHidden = " hidden" }
-
-	paginate(int(cfg.ps))
+	fmt.Printf("\r\033[KIndexed %s (%.1f s)\n", scanProgress(), time.Since(start).Seconds())
 
 	http.Handle("/static/", http.FileServer(http.FS(staticFS)))
 
 	http.HandleFunc("/thumbnail/", thumbnailHandler)
 	http.HandleFunc("/image/", imageHandler)
 	http.HandleFunc("/context/", contextHandler)
+	http.HandleFunc("/settings", settingsHandler)
+	http.HandleFunc("/rescan", rescanHandler)
+	http.HandleFunc("/state", stateHandler)
 
 	http.HandleFunc("/dirs", func(w http.ResponseWriter, r *http.Request) {
+		s := settingsOf(r)
+		x, err := indexFor(s)
+		if err != nil {
+			http.Error(w, "Unable to index: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Query().Get("g") != x.gen {
+			http.Error(w, "Outdated", http.StatusGone)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(dirInfos)
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(x.view(s.view()).dirs)
 	})
 
 	// first, previous, position, next, last
@@ -1399,13 +1359,35 @@ func main() {
 	}
 
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s := settingsOf(r)
+		x, err := indexFor(s)
+		if err != nil {
+			http.Error(w, "Unable to index: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		view := x.view(s.view())
+		pages := view.pages
+		lsd := s.lsd && !s.flat
+
 		k := 1
 		if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil { k = v }
+		if v, err := strconv.Atoi(r.URL.Query().Get("at")); err == nil { k = view.pageOf(v) }
 		k = max(1, min(k, len(pages)))
 		pg := pages[k-1]
-		contNext := k < len(pages) && pages[k].contPrev
+
+		// the first / last thumbnail group continues on the adjacent page (lightbox navigation);
+		// without folder headings, consecutive groups render as one
+		contPrev := k > 1 && (pg.cont >= 0 || !lsd)
+		contNext := k < len(pages) && (pages[k].cont >= 0 || !lsd)
+
+		cssHidden := ""
+		if !lsd || len(view.dirs) < 2 { cssHidden = " hidden" }
 
 		w.Header().Set("Content-Type", "text/html")
+		folderHidden := ""
+		if isDefPath(x.root) { folderHidden = " hidden" }
+
+		w.Header().Set("Cache-Control", "no-cache") // depends on the settings
 		fmt.Fprintf(w, `<!doctype html>
 <html>
 <head>
@@ -1416,17 +1398,50 @@ func main() {
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/script.js" defer></script>
 <style>:root { --tile-w: %dpx; }</style>
-`, cfg.width)
+`, s.width)
 
 		fmt.Fprintf(w, `
 </head>
-<body data-width="%d" data-fit="%t" data-page="%d" data-cont-prev="%t" data-cont-next="%t">
+<body data-gen="%s" data-root="%s" data-set="%s" data-cookie="%s" data-page="%d" data-cont-prev="%t" data-cont-next="%t">
 <button type="button" class="menu-btn%s" id="menuBtn" title="Folders (m)" aria-expanded="false" aria-controls="menuPanel">&#9776;</button>
 <div class="menu-overlay" id="menuOverlay"></div>
 <nav class="menu-panel" id="menuPanel" aria-label="Folders">
 	<input type="search" id="menuFilter" placeholder="filter" autocomplete="off" spellcheck="false" />
 	<ul id="menuList"></ul>
 </nav>
+<button type="button" class="menu-btn" id="setBtn" title="Settings (s)" aria-expanded="false" aria-controls="setPanel">&#9881;&#xFE0E;</button>
+<form class="set-panel" id="setPanel" aria-label="Settings" autocomplete="off" hidden>
+	<div class="set-title">Settings</div>
+	<div class="set-body">
+		<h2>Thumbnails</h2>
+		<section>
+			<label class="set-wide">Width <output id="setWidth"></output><input type="range" name="w" min="50" max="600" step="25" /></label>
+			<label>Crop tall images <input type="checkbox" name="fit" /></label>
+		</section>
+		<h2>Order</h2>
+		<section>
+			<div class="set-row">Sort <button type="button" id="setShuffle" hidden>&#8635; Shuffle again</button><div class="set-seg" role="radiogroup" aria-label="Sort"><label><input type="radio" name="sort" value="name" />Name</label><label><input type="radio" name="sort" value="sd" />Newest</label><label><input type="radio" name="sort" value="sa" />Oldest</label><label><input type="radio" name="sort" value="sh" />Shuffle</label></div></div>
+			<label>Items per page <input type="number" name="ps" min="0" step="100" title="0: single page" /></label>
+		</section>
+		<h2>Folders</h2>
+		<section>
+			<label>Show folder names <input type="checkbox" name="lsd" /></label>
+			<label>Flatten into one list <input type="checkbox" name="f" /></label>
+			<label>Ignore subfolders <input type="checkbox" name="cd" /></label>
+		</section>
+		<h2>Lightbox</h2>
+		<section>
+			<div>Image size <div class="set-seg" role="radiogroup" aria-label="Image size"><label><input type="radio" name="preset" value="none" />Original</label><label><input type="radio" name="preset" value="hd" />HD</label><label><input type="radio" name="preset" value="4k" />4K</label></div></div>
+		</section>
+		<div class="set-actions">
+			<button type="button" id="setSave" title="For the next start, and all devices without own settings">Save settings as default</button>
+			<button type="button" id="setFolder" title="%s"%s>Make this the default folder</button>
+			<button type="button" id="setReset" title="Back to the defaults">Reset</button>
+			<button type="button" id="setRescan" title="Look for new files">Rescan</button>
+			<output id="setStatus" role="status"></output>
+		</div>
+	</div>
+</form>
 <div id="lightbox">
 	<div id="lightboxClose">&#x2716;</div>
 	<img id="lightboxImage" src="" />
@@ -1434,18 +1449,19 @@ func main() {
 <div id="btn-top"><a href="#" class="btn-top"></a></div>
 <div id="btn-mode"><a href="javascript:void(0)"></a></div>
 %s
-`, cfg.width, cfg.fit, k, pg.contPrev, contNext, cssHidden, pager(k, len(pages)))
+`, x.gen, html.EscapeString(x.root), html.EscapeString(s.query()), settingsCookie(), k, contPrev, contNext, cssHidden, html.EscapeString(x.root), folderHidden, pager(k, len(pages)))
 
 		first := true
 		var last bool
 
 		// folder continued from the previous page
-		if pg.cont >= 0 && cfg.lsd {
-			fmt.Fprintf(w, `<ul class="stretch"><li><div class="dir-container cont" data-dir="%d"><span>%s</span></div></li>`, fileInfos[pg.cont].ID, html.EscapeString(fileInfos[pg.cont].Path))
+		if pg.cont >= 0 && lsd {
+			fmt.Fprintf(w, `<ul class="stretch"><li><div class="dir-container cont" data-dir="%d"><span>%s</span></div></li>`, pg.cont, html.EscapeString(x.files[pg.cont].Path))
 			first = false
 		}
 
-		for _, itm := range fileInfos[pg.start:pg.end] {
+		for _, id := range view.order[pg.start:pg.end] {
+			itm := &x.files[id]
 			if itm.isFile {
 				if first {
 					fmt.Fprint(w, `<ul class="flex">`)
@@ -1455,12 +1471,12 @@ func main() {
 				}
 				last = itm.isFile
 
-				if cfg.lsd {
-					fmt.Fprintf(w, `<li tabindex="0"><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Name), itm.ID, itm.cType, html.EscapeString(itm.Name))
+				if lsd {
+					fmt.Fprintf(w, `<li tabindex="0"><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Name), id, itm.cType, html.EscapeString(itm.Name))
 				} else {
-					fmt.Fprintf(w, `<li tabindex="0"><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Path), itm.ID, itm.cType, html.EscapeString(itm.Name))
+					fmt.Fprintf(w, `<li tabindex="0"><img title="%s" data-id="%d" data-ct="%s" /><span class="name" hidden="until-found">%s</span></li>`, html.EscapeString(itm.Path), id, itm.cType, html.EscapeString(itm.Name))
 				}
-			} else if cfg.lsd {
+			} else if lsd {
 				if first {
 					fmt.Fprint(w, `<ul class="stretch">`)
 					first = false
@@ -1469,7 +1485,7 @@ func main() {
 				}
 				last = itm.isFile
 
-				fmt.Fprintf(w, `<li><div class="dir-container" id="%d" data-dir="%d"><span>%s</span></div></li>`, itm.ID, itm.ID, html.EscapeString(itm.Path))
+				fmt.Fprintf(w, `<li><div class="dir-container" id="%d" data-dir="%d"><span>%s</span></div></li>`, id, id, html.EscapeString(itm.Path))
 			}
 		}
 		fmt.Fprint(w, `</ul></body></html>`)
@@ -1480,12 +1496,27 @@ func main() {
 	go func() {
 		if cfg.open {
 			time.Sleep(250 * time.Millisecond)
-			open(fmt.Sprintf("http://%s", addr))
+			open(urls[0])
 		}
 		<-c
 		os.Exit(0)
 	}()
 
-	fmt.Printf("Server running on http://%s\nCtrl+c to exit\n", addr)
-	http.Serve(ln, nil)
+	var handler http.Handler = http.DefaultServeMux
+	info := ""
+	if cfg.auth && cfg.pass != nil {
+		handler = newAuth(handler, cfg.pass, cfg.port)
+		info = " (login required)"
+	}
+	// reject actions (POST) triggered by other websites
+	handler = http.NewCrossOriginProtection().Handler(handler)
+	handler = hostGuard(handler, append(splitList(cfg.hosts), ips...))
+
+	fmt.Printf("Server running on %s%s\nCtrl+c to exit\n", strings.Join(urls, ", "), info)
+	errs := make(chan error)
+	for _, ln := range lns {
+		go func() { errs <- http.Serve(ln, handler) }()
+	}
+	fmt.Println(<-errs)
+	os.Exit(1)
 }

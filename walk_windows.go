@@ -17,7 +17,7 @@ const (
 )
 
 // listDir lists the subfolders and media files of a folder. FindFirstFileExW is considerably faster than
-// os.ReadDir (which queries the volume per folder) and carries the mod time (no stat per file).
+// os.ReadDir (which queries the volume per folder) and carries the mod time (no stat per file, except for links: if mtime is set).
 // As with os.ReadDir, symbolic links and junctions to folders are not followed.
 func listDir(path string, mtime bool) (dirs []string, files []dirFile, err error) {
 	pattern := longPath(path)
@@ -45,9 +45,10 @@ func listDir(path string, mtime bool) (dirs []string, files []dirFile, err error
 			}
 		} else if cType, ok := fileFormats[normExt(name)]; ok {
 			f := dirFile{name: name, cType: cType}
-			if mtime {
-				f.mod = fd.LastWriteTime.Nanoseconds() / 1e9
-				if reparse { // link: the target's mod time
+			f.mod = fd.LastWriteTime.Nanoseconds() / 1e9
+			if reparse { // link: the target's mod time
+				f.mod = modUnknown
+				if mtime {
 					f.mod = 0
 					if fi, err := os.Stat(path + `\` + name); err == nil {
 						f.mod = fi.ModTime().Unix()
