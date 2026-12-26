@@ -61,6 +61,10 @@ document.addEventListener("DOMContentLoaded", ev => {
 
 			if (rot.hasOwnProperty(imageID)) lightboxImage.style.transform = `rotate(${rot[imageID]}deg)`;
 			else lightboxImage.style.transform = "";
+
+			// apply without animating, then restore: navigation waits for the fade's transitionend
+			void lightboxImage.offsetWidth;
+			lightboxImage.style.transition = "";
 			return;
 		}
 
